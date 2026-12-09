@@ -1,0 +1,47 @@
+{
+  "images": [
+    {
+      "repository": "hyperme-sh/ai-service/runtime",
+      "digest": "sha256:dfa23ad5221a0681be449a20f03671fffc537cc180e33e59454e108120dfbc9a",
+      "published_commit": "5effcc5516882a27ea836d8f6f584cfab2cc8bde",
+      "run_url": "https://github.com/hyperme-sh/ai-service/actions/runs/43669564183"
+    },
+    {
+      "repository": "hyperme-sh/ai-service/runtime",
+      "digest": "sha256:85b127a70dce49ee99ff7caa51517c416387fab1ecb37c3d8c1e53897912a57d",
+      "published_commit": "fcd217d0aa345832c218b85546ca3637afb01cf9",
+      "run_url": "https://github.com/hyperme-sh/ai-service/actions/runs/43668364787"
+    },
+    {
+      "repository": "hyperme-sh/ai-service/runtime",
+      "digest": "sha256:679735d0c2f9e84044d7d21dc22a9d7795a7d0a7f691aaf9a11ecf85fcf168cf",
+      "published_commit": "fa2be78c730ea37892424c1125a91331d127d930",
+      "run_url": "https://github.com/hyperme-sh/ai-service/actions/runs/43665205764"
+    },
+    {
+      "repository": "hyperme-sh/ai-service/runtime",
+      "digest": "sha256:a9ac2567be42b5fc83530e26398a1bd86d30e1a3b373f8b70256849343872731",
+      "published_commit": "a2feb2c6e0dca2fdd98f34e8058a579c8d194a5b",
+      "run_url": "https://github.com/hyperme-sh/ai-service/actions/runs/43664268188"
+    },
+    {
+      "repository": "hyperme-sh/ai-service/core",
+      "digest": "sha256:afb0a2a8f664a5c984ba654f7f1f17d3c0aed557ba66a5a806460db238ae1b41",
+      "published_commit": "5effcc5516882a27ea836d8f6f584cfab2cc8bde",
+      "run_url": "https://github.com/hyperme-sh/ai-service/actions/runs/43669564141"
+    },
+    {
+      "repository": "hyperme-sh/ai-service/core",
+      "digest": "sha256:80f23f619fce5696eaf1b7fd2c9d7a39dece1196701030c4ae69f972b8f2d8a3",
+      "published_commit": "fcd217d0aa345832c218b85546ca3637afb01cf9",
+      "run_url": "https://github.com/hyperme-sh/ai-service/actions/runs/43668364822"
+    },
+    {
+      "repository": "hyperme-sh/ai-service/core",
+      "digest": "sha256:7258ff01be25055f0da1a1e34ff9c71b2d5dca96e85be4480f2d6fd5a6aef17b",
+      "published_commit": "fa2be78c730ea37892424c1125a91331d127d930",
+      "run_url": "https://github.com/hyperme-sh/ai-service/actions/runs/43665205742"
+    }
+  ],
+  "scope": "Successful retained runtime/core publication logs; all selected digests require fresh static scans"
+}

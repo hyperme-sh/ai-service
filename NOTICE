@@ -1,0 +1,18 @@
+Hypermesh AI service
+Copyright 2026 Fyber Labs
+
+Licensed under the Apache License, Version 2.0. See LICENSE.
+Third-party dependencies retain their own licenses and notices.
+Python and Debian notices remain at their system locations.
+
+Owner legal-text verification tooling is adapted from hyperme-sh/plane
+(Apache-2.0).
+
+History and third-party notice tooling is adapted from hyperme-sh/plane,
+Fyber Labs verification tooling and hyperme-sh/oracles (Apache-2.0), with upstream
+product-template and TURN attribution preserved. Copied dependency legal texts
+and their version/hash index are under /usr/share/doc/ai-service/third-party.
+
+Source pairing and replacement tooling is adapted from hyperme-sh/oracles and
+hyperme-sh/plane. Corresponding source materials and recipient
+instructions travel under /usr/share/doc/ai-service/sources.
