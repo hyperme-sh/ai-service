@@ -23,7 +23,7 @@ def test_installed_environment_receives_runtime_and_dev_fixtures(tmp_path):
     subprocess.run(['bash','-c','set -euo pipefail; scratch="$1"; shift; fixture_wheels=("$@");\n'+command,
                     'fixture-test',str(tmp_path),*wheels],env=env,check=True)
     assert json.loads(calls.read_text()) == ['pip','install','--no-config','--python',
-        str(tmp_path/'venv/bin/python'),'--no-deps','--reinstall',*wheels]
+        str(tmp_path/'venv/bin/python'),'--no-deps','--only-binary',':all:','--reinstall',*wheels]
     calls.unlink()
     subprocess.run(['bash','-c','set -euo pipefail; scratch="$1"; fixture_wheels=();\n'+command,
                     'fixture-test',str(tmp_path)],env=env,check=True)

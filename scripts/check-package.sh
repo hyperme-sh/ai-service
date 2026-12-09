@@ -42,7 +42,7 @@ esac
 if (( $# > 1 )); then echo 'Unexpected arguments' >&2; exit 2; fi
 uv sync --frozen --python 3.13 "${sync_options[@]}"
 if (( ${#fixture_wheels[@]} )); then
-  uv pip install --no-config --python .venv/bin/python --no-deps --reinstall "${fixture_wheels[@]}"
+  uv pip install --no-config --python .venv/bin/python --no-deps --only-binary :all: --reinstall "${fixture_wheels[@]}"
 fi
 .venv/bin/python scripts/verify_preparation_environment.py "$PWD"
 source scripts/test-scope.sh
@@ -59,7 +59,7 @@ uv venv --python 3.13 "$scratch/venv"
 # The installed test environment also needs verified dev-only fixture wheels;
 # installing the application alone resolves only its runtime dependencies.
 if (( ${#fixture_wheels[@]} )); then
-  uv pip install --no-config --python "$scratch/venv/bin/python" --no-deps --reinstall "${fixture_wheels[@]}"
+  uv pip install --no-config --python "$scratch/venv/bin/python" --no-deps --only-binary :all: --reinstall "${fixture_wheels[@]}"
 fi
 uv pip install --no-config --python "$scratch/venv/bin/python" --no-deps "$scratch"/dist/*.whl
 cp -R tests "$scratch/"
