@@ -38,7 +38,7 @@ docker() {
     result=subprocess.run(['bash','-c',fake+(ROOT/'scripts/publish-test-container.sh').read_text()],env=env,capture_output=True,text=True)
     assert (result.returncode==0)==success,result.stderr
     assert calls.exists()==push
-    if push:assert calls.read_text().strip()==f'ghcr.io/example/owner/{variant}:test'
+    if push:assert calls.read_text().strip()==f'ghcr.io/example/owner/{variant}:latest'
 
 
 def test_no_artifact_publication_and_no_pr_registry_credentials():
@@ -70,7 +70,7 @@ def test_fixture_selection_excludes_dev_only_packages(tmp_path):
     assert [p.name for p in dest.iterdir()]==['runtime_dep-1.0-py3-none-any.whl']
 
 
-def test_runtime_test_publishes_the_audited_neutral_image():
+def test_runtime_main_publishes_the_audited_neutral_image():
     workflow = (ROOT / '.github/workflows/package.yml').read_text()
     assert 'create-github-app-token' not in workflow
     assert 'build-hosted-adapter' not in workflow
