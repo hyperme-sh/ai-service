@@ -46,7 +46,7 @@ jobs:
         with:
           node-version: '24.22.3'
           package-manager-cache: false
-      - name: Bind the release manifest to successful TEST qualification
+      - name: Bind the release manifest to successful runtime qualification
         id: manifest
         env:
           GH_TOKEN: ${{ github.token }}

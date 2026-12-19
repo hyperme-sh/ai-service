@@ -45,14 +45,14 @@ gh attestation verify runtime-release-manifest.json --repo hyperme-sh/ai-service
 ```
 
 Confirm that the manifest's `test_run_id` names a successful `package.yml`
-run for `source_sha`. For an authorized promotion, use
-`docker buildx imagetools inspect IMAGE:prod --format '{{printf "%s" .Manifest.Digest}}'`
-or the selected minor tag and repeat for `latest` in both registries. Each
-result must equal the signed manifest's `digest` for the promoted version.
-Deploy and pull using the selected tag.
+run for `source_sha`. For an authorized promotion, compare
+`docker buildx imagetools inspect IMAGE:vX.Y.Z --format '{{printf "%s" .Manifest.Digest}}'`
+and the same for `latest` in both registries. Each result must equal the signed
+manifest's `digest` for the promoted version. Deploy and pull using the selected
+version tag.
 
 ## Container image selection
 
-Container builds and CI select images by version or channel tag. CI checks
+Container builds and CI select images by explicit version tags. CI checks
 Dockerfiles, Compose files, and workflow image declarations for digest selectors.
 A resolved digest may be recorded as provenance.

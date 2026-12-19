@@ -5,7 +5,7 @@ The prepared image carries upstream source archives at
 in `index.json`. These files travel inside the container; there is no separate
 Actions archive or package publication. The build refuses changed downloads,
 changed installed package versions, changed native files or a changed native
-SBOM. Source hashes identify the bytes supplied; TEST still uses moving channels.
+SBOM. Source hashes identify the bytes supplied.
 
 ## Included materials
 
@@ -39,8 +39,8 @@ docker rm "$container"
 ```
 
 `$IMAGE` is the container the recipient obtained. These extraction steps do not
-change registry visibility. The existing main workflow publishes the moving TEST
-channel after its source and replacement checks pass.
+change registry visibility. The main workflow publishes `latest` after its source
+and replacement checks pass.
 
 ## Replacing libraries
 
