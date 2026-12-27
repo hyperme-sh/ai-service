@@ -41,6 +41,7 @@ async def test_generated_inference_and_usage_clients_share_server_contract(
             return httpx.Response(404, json={"detail": "not_found"})
         if action["action"] == "measured":
             measured.update(action)
+            measured.setdefault("outcome", "complete")
         if action["action"] == "finish":
             rows.append(dict(id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"ai:{tenant}:{actor}:{key}")),
                              user_id=actor, model="sdk-contract-test", created_at="2026-01-01T00:00:00Z",
