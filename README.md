@@ -14,9 +14,9 @@ central scheduled ai-service-installed lane, including the installed SDK contrac
 
 ## Inference and accounting
 
-Set `ACCOUNTING_BACKEND` to `internal`, `none`, or `http`. Configure `AI_ACCOUNTING_MODEL_INPUT_LIMITS_JSON` for the supported models. Each inference supplies a model and prompt. Clients can supply a request UUID for idempotent retries. The service assigns a fresh UUID when an existing client omits it. The service verifies tenant and model access, reserves token capacity, and records measured input and output token counts. A request UUID identifies one operation across retries. The inference response includes its accounting reference, measured quantity and contract cost in USD. History and tenant totals retain their cost fields.
+On Plane, set `AI_ACCOUNTING_BACKEND` to `internal`, `none`, or `http`. Configure `AI_ACCOUNTING_MODEL_INPUT_LIMITS_JSON` for the supported models. Each inference supplies a model and prompt. Clients can supply a request UUID for idempotent retries. The service assigns a fresh UUID when an existing client omits it. The service verifies tenant and model access, reserves token capacity, and records measured input and output token counts. A request UUID identifies one operation across retries. The inference response includes its accounting reference, measured quantity and contract cost in USD. History and tenant totals retain their cost fields.
 
-The service writes inference history and the `tokens.used.v1` outbox event in the same database transaction. Apply the SQL files in `src/ai_service/migrations` in order before starting the service.
+Plane stores inference history and the `tokens.used.v1` outbox record together. See [the Plane integration](docs/features/plane.md) for deployment settings.
 
 ## Automatic image publication
 

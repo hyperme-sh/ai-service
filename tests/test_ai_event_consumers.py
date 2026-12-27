@@ -1,115 +1,36 @@
-"""Unit tests for AI event consumers (agent entitlements)."""
-
-from __future__ import annotations
-
 import hashlib
-import uuid
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock
+from uuid import uuid4
 
-import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
-from api.common.event_types import PURCHASE_COMPLETED_V1
-from controlplane_events.envelope import ControlPlaneEventEnvelope
-from controlplane_events.payloads.purchase_completed import PurchaseCompletedEvent
-
-from ai_service.infrastructure.event_consumers import build_ai_event_consumers
+from ai_service import plane
+from ai_service.infrastructure.event_consumers import router
 
 
-@pytest.mark.asyncio
-async def test_purchase_completed_inserts_entitlement_for_agent_listing():
-    tid = uuid.uuid4()
-    lid = uuid.uuid4()
-    buyer = uuid.uuid4()
-    pur = uuid.uuid4()
-    lic = "secret-license"
-    mock_listing = MagicMock()
-    mock_listing.listing_type = "agent"
-
-    mock_session = MagicMock()
-    mock_session.commit = AsyncMock()
-    mock_result = MagicMock()
-    mock_result.scalar_one_or_none.return_value = mock_listing
-    mock_session.execute = AsyncMock(side_effect=[MagicMock(), mock_result])
-    mock_maker = MagicMock()
-    mock_maker.return_value.__aenter__ = AsyncMock(return_value=mock_session)
-    mock_maker.return_value.__aexit__ = AsyncMock(return_value=None)
-
-    consumer = build_ai_event_consumers("postgresql://localhost/controlplane")
-
-    with patch(
-        "ai_service.infrastructure.event_consumers.get_session_maker",
-        return_value=mock_maker,
-    ):
-        env = ControlPlaneEventEnvelope(
-            event_type=PURCHASE_COMPLETED_V1,
-            service="marketplace-service",
-            tenant_id=tid,
-            payload=PurchaseCompletedEvent(
-                purchase_id=pur,
-                listing_id=lid,
-                buyer_id=buyer,
-                tenant_id=tid,
-                license_key=lic,
-            ).to_envelope_payload(),
-        )
-        await consumer.handle_message(
-            key=None,
-            value=env.model_dump_json().encode("utf-8"),
-            headers={},
-        )
-
-    mock_session.add.assert_called_once()
-    added = mock_session.add.call_args[0][0]
-    assert added.license_key_sha256 == hashlib.sha256(lic.encode("utf-8")).hexdigest()
-    mock_session.commit.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_purchase_completed_skips_non_agent():
-    tid = uuid.uuid4()
-    mock_listing = MagicMock()
-    mock_listing.listing_type = "plugin"
-
-    mock_session = MagicMock()
-    mock_session.commit = AsyncMock()
-    mock_result = MagicMock()
-    mock_result.scalar_one_or_none.return_value = mock_listing
-    mock_session.execute = AsyncMock(side_effect=[MagicMock(), mock_result])
-    mock_maker = MagicMock()
-    mock_maker.return_value.__aenter__ = AsyncMock(return_value=mock_session)
-    mock_maker.return_value.__aexit__ = AsyncMock(return_value=None)
-
-    consumer = build_ai_event_consumers("postgresql://localhost/controlplane")
-
-    with patch(
-        "ai_service.infrastructure.event_consumers.get_session_maker",
-        return_value=mock_maker,
-    ):
-        env = ControlPlaneEventEnvelope(
-            event_type=PURCHASE_COMPLETED_V1,
-            service="marketplace-service",
-            tenant_id=tid,
-            payload=PurchaseCompletedEvent(
-                purchase_id=uuid.uuid4(),
-                listing_id=uuid.uuid4(),
-                buyer_id=uuid.uuid4(),
-                tenant_id=tid,
-                license_key="x",
-            ).to_envelope_payload(),
-        )
-        await consumer.handle_message(
-            key=None,
-            value=env.model_dump_json().encode("utf-8"),
-            headers={},
-        )
-
-    mock_session.add.assert_not_called()
-
-
-@pytest.mark.parametrize("legacy_setting", [None, "retired-transport"])
-def test_consumer_uses_postgres_delivery(monkeypatch, legacy_setting):
-    from controlplane_api.config import settings
-    from controlplane_events.routing_consumer import RoutingControlPlaneConsumer
-    monkeypatch.setattr(settings, "azure_service_bus_connection_string", legacy_setting)
-    consumer = build_ai_event_consumers("postgresql://fixture:fixture@localhost/fixture")
-    assert isinstance(consumer, RoutingControlPlaneConsumer)
+def test_purchase_binding_and_license_hash(monkeypatch):
+    tenant, buyer, purchase, listing, event = (str(uuid4()) for _ in range(5))
+    payload = dict(tenant_id=tenant, buyer_id=buyer, purchase_id=purchase,
+                   listing_id=listing, license_key="fixture")
+    envelope = dict(service="marketplace-service", event_type="purchase.completed.v1",
+                    tenant_id=tenant, payload=payload)
+    body = dict(event_id=event, envelope=envelope)
+    app = FastAPI()
+    app.include_router(router)
+    monkeypatch.setenv("AI_MARKETPLACE_EVENTS_TOKEN", "fixture")
+    send = AsyncMock(return_value={"accepted": True})
+    monkeypatch.setattr(plane, "call", send)
+    with TestClient(app) as client:
+        assert client.post("/internal/events", json=body).status_code == 401
+        client.headers.update({"authorization": "Bearer fixture", "idempotency-key": event})
+        envelope["tenant_id"] = str(uuid4())
+        assert client.post("/internal/events", json=body).status_code == 400
+        send.assert_not_awaited()
+        envelope["tenant_id"] = tenant
+        assert client.post("/internal/events", json=body).json()["committed"]
+        assert send.await_args.args[1] == f"entitlements/{buyer}/{purchase}"
+        assert send.await_args.kwargs["body"]["license_hash"] == hashlib.sha256(b"fixture").hexdigest()
+        payload["license_key"] = None
+        assert client.post("/internal/events", json=body).status_code == 200
+        send.assert_awaited_once()

@@ -1,72 +1,42 @@
-"""Apply agent entitlements from completed purchases."""
-
-from __future__ import annotations
-
+"""Forward verified Marketplace purchases to the Plane entitlement operation."""
 import hashlib
-import uuid
+import hmac
+import os
+from uuid import UUID
 
-from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession
-
-from controlplane_api.event_types import PURCHASE_COMPLETED_V1
-from controlplane_events.routing_consumer import RoutingControlPlaneConsumer
-from controlplane_events.topics import CONTROLPLANE_EVENTS_V1
-from api.infrastructure.persistence.db_session import get_session_maker
-from controlplane_db.models import AiAgentEntitlement, MarketplaceListing
+from fastapi import APIRouter, HTTPException, Request
 from controlplane_events.payloads.purchase_completed import PurchaseCompletedEvent
 
-AI_SERVICE_EVENTS_GROUP = "ai-service-controlplane-events"
+from ai_service import plane
+
+router = APIRouter()
 
 
-async def _set_tenant_guc(session: AsyncSession, tenant_id: uuid.UUID) -> None:
-    from sqlalchemy import text
-
-    await session.execute(
-        text("SELECT set_config('app.current_tenant_id', :tid, true)"),
-        {"tid": str(tenant_id)},
-    )
-
-
-def build_ai_event_consumers(database_url: str):
-    async def on_purchase_completed(_envelope, payload: PurchaseCompletedEvent) -> None:
-        tid = payload.tenant_id
-        if not payload.license_key:
-            return
-        maker = get_session_maker()
-        async with maker() as session:
-            await _set_tenant_guc(session, tid)
-            res = await session.execute(
-                select(MarketplaceListing).where(
-                    MarketplaceListing.id == payload.listing_id,
-                    MarketplaceListing.tenant_id == tid,
-                )
-            )
-            listing = res.scalar_one_or_none()
-            if listing is None or listing.listing_type != "agent":
-                return
-            digest = hashlib.sha256(payload.license_key.encode("utf-8")).hexdigest()
-            ent = AiAgentEntitlement(
-                id=uuid.uuid4(),
-                tenant_id=tid,
-                buyer_id=payload.buyer_id,
-                purchase_id=payload.purchase_id,
-                listing_id=payload.listing_id,
-                license_key_sha256=digest,
-            )
-            session.add(ent)
-            try:
-                await session.commit()
-            except IntegrityError:
-                await session.rollback()
-
-    routes = {
-        PURCHASE_COMPLETED_V1: (PurchaseCompletedEvent, on_purchase_completed),
-    }
-    return RoutingControlPlaneConsumer(
-        database_url,
-        [CONTROLPLANE_EVENTS_V1],
-        AI_SERVICE_EVENTS_GROUP,
-        routes,
-        client_id="ai-service-events",
-    )
+@router.post("/internal/events")
+async def purchase_completed(request: Request):
+    token = os.getenv("AI_MARKETPLACE_EVENTS_TOKEN")
+    auth = request.headers.getlist("authorization")
+    if not token or len(auth) != 1 or not hmac.compare_digest(auth[0].encode(), ("Bearer " + token).encode()):
+        raise HTTPException(401, "Marketplace credential required")
+    try:
+        data = await request.json()
+        event_id = str(UUID(data["event_id"]))
+        envelope = data["envelope"]
+        if (request.headers.getlist("idempotency-key") != [event_id]
+                or envelope["service"] != "marketplace-service"
+                or envelope["event_type"] != "purchase.completed.v1"):
+            raise ValueError
+        payload = PurchaseCompletedEvent.model_validate(envelope["payload"])
+        if str(payload.tenant_id) != envelope["tenant_id"]:
+            raise ValueError
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise HTTPException(400, "Invalid purchase delivery") from None
+    duplicate = False
+    if payload.license_key:
+        reply = await plane.call(payload.tenant_id, f"entitlements/{payload.buyer_id}/{payload.purchase_id}",
+            method="PUT", purchase=True, body={"listing_id": str(payload.listing_id),
+            "license_hash": hashlib.sha256(payload.license_key.encode()).hexdigest()})
+        if reply.get("accepted") is not True:
+            raise HTTPException(503, "Entitlement unavailable")
+        duplicate = reply.get("duplicate", False)
+    return {"committed": True, "event_id": event_id, "duplicate": duplicate}

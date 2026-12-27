@@ -2,41 +2,21 @@
 from decimal import Decimal
 import asyncio
 import os
-import json
 import uuid
 import httpx
 
 from fastapi import HTTPException
 from controlplane_accounting import AccountingError, Scope
-from controlplane_accounting.config import configured_backend
 from controlplane_api.config import settings
-
-from ai_service.accounting import InferenceAccounting
-from ai_service.infrastructure.persistence.accounting_journal import PostgresJournal
+from ai_service.plane import PlaneAccounting
 from ai_service.domain.dtos import InferenceResponse
 
 
 def configured():
-    mode = os.environ.get('ACCOUNTING_BACKEND')
-    config = dict(os.environ)
-    dsn = config.get('ACCOUNTING_DATABASE_URL') or settings.database_url
-    dsn = dsn.replace('postgresql+asyncpg://', 'postgresql://').replace('postgresql+psycopg://', 'postgresql://')
-    config['ACCOUNTING_DATABASE_URL'] = dsn
-    backend = configured_backend(config, authorize=lambda scope, operation: operation != 'grant', units=('tokens',))
-    resources = json.loads(config.get('AI_ACCOUNTING_MODEL_RESOURCES_JSON', '{}'))
-    if not isinstance(resources, dict): raise ValueError('Invalid model accounting map')
-    for model, resource in resources.items():
-        if not isinstance(model, str) or not model or not isinstance(resource, str) or not resource.startswith('listing:'):
-            raise ValueError('Invalid model accounting map')
-        if resource != 'listing:' + str(uuid.UUID(resource[8:])):
-            raise ValueError('Noncanonical model funding resource')
-    limits = json.loads(config.get('AI_ACCOUNTING_MODEL_INPUT_LIMITS_JSON', '{}'))
-    if not isinstance(limits, dict) or any(not isinstance(k,str) or not k or type(v) is not int or not 1 <= v <= 2**31-1 for k,v in limits.items()):
-        raise ValueError('Invalid model input limits')
-    return InferenceAccounting(backend, PostgresJournal(dsn), mode=mode or 'internal', model_resources=resources, input_limits=limits)
+    return PlaneAccounting()
 
 
-async def execute(request, body, tenant_id, actor, session):
+async def execute(request, body, tenant_id, actor):
     if body.billing_mode != 'none' or body.budget_id is not None:
         raise HTTPException(409, 'The configured inference backend uses its own funding scope')
     owner = request.app.state.accounting
@@ -84,16 +64,9 @@ async def execute(request, body, tenant_id, actor, session):
     if result['outcome'] != 'complete':
         raise HTTPException(503, 'Model connection failed')
     inference_id = uuid.uuid5(uuid.NAMESPACE_URL, f'ai:{tenant_id}:{actor}:{request_id}')
-    from ai_service.infrastructure.persistence.repos import SqlAiInferenceRepository
-    await SqlAiInferenceRepository(session).create_neutral(id=inference_id, tenant_id=tenant_id,
-        user_id=actor, model=body.model, input_tokens=result['input_tokens'], output_tokens=result['output_tokens'])
-    from ai_service.outbox import publish_in_session
-    from controlplane_events.payloads.tokens_used import TokensUsedEvent
-    await publish_in_session(session,tenant_id=tenant_id,business_id=inference_id,event_type='tokens.used.v1',
-        payload=TokensUsedEvent(user_id=actor,tenant_id=tenant_id,model=body.model,
-            input_tokens=result['input_tokens'],output_tokens=result['output_tokens'],cost_usd=Decimal(0)).to_envelope_payload())
+    from ai_service.outbox import deliver
+    await deliver(tenant_id, inference_id)
     if row.get('accounting_status') == 'expired_unfunded':
-        request.state.commit_measured_usage = True
         raise HTTPException(503, 'Measured usage retained; expired reservation requires reconciliation')
     return InferenceResponse(text=result['text'], model=body.model, input_tokens=result['input_tokens'],
         output_tokens=result['output_tokens'], cost_usd=Decimal(0), inference_id=inference_id,
