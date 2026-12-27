@@ -53,6 +53,8 @@ async def execute(request, body, tenant_id, actor):
                 await owner.measured(scope, request_id, text='', input_tokens=0, output_tokens=0, outcome='connection_failed')
                 await owner.finish(scope, request_id)
                 raise HTTPException(503, 'Model connection failed') from None
+            except AccountingError:
+                raise
             except (httpx.HTTPError, ValueError, TimeoutError):
                 raise HTTPException(502, 'Model outcome is unknown; retry cannot repeat inference') from None
         row = await owner.finish(scope, request_id)

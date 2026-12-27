@@ -6,6 +6,7 @@ import os
 import httpx
 from fastapi import HTTPException
 from controlplane_accounting import AccountingError
+from controlplane_accounting.contract import ERROR_STATUS
 
 
 async def call(tenant, path, *, body=None, params=None, method=None, purchase=False):
@@ -21,10 +22,7 @@ async def call(tenant, path, *, body=None, params=None, method=None, purchase=Fa
                                             url, params=params, json=body, headers=headers)
         if response.is_error and path.startswith("accounting-requests/"):
             detail = response.json().get("detail")
-            if isinstance(detail, str) and detail in {
-                "not_found", "conflict", "expired", "forbidden", "unsupported",
-                "invalid_request", "insufficient_balance", "unavailable",
-            }:
+            if isinstance(detail, str) and ERROR_STATUS.get(detail) == response.status_code:
                 raise AccountingError(detail)
         if response.status_code == 409:
             raise HTTPException(409, "Conflicting Plane operation")
