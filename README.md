@@ -33,3 +33,6 @@ image digests. Infra polls for TEST updates and manages production separately.
 Container builds and CI select images by explicit version tags. CI checks
 Dockerfiles, Compose files, and workflow image declarations for digest selectors.
 A resolved digest may be recorded as provenance.
+
+Package versions use `MAJOR.MINOR.PATCH`. A PR may change the major or minor.
+Main allocates the next patch automatically.
