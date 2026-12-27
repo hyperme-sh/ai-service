@@ -50,7 +50,6 @@ async def test_generated_inference_and_usage_clients_share_server_contract(
         return httpx.Response(200, json=dict(stage="reserved" if action["action"] == "prepare" else "running"))
 
     respx.route(method="POST", url__startswith=base + "accounting-requests/").mock(side_effect=accounting)
-    respx.get(base + "outbox").respond(200, json={"items": []})
     respx.get(base + "usage/history").mock(side_effect=lambda request: httpx.Response(200, json={"items": rows, "total": len(rows)}))
     respx.get(base + "usage/summary").respond(200, json={"input_tokens": 10, "output_tokens": 20})
     respx.post("http://test-llm.invalid/v1/chat/completions").respond(

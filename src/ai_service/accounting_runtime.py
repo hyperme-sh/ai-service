@@ -66,8 +66,6 @@ async def execute(request, body, tenant_id, actor):
     if result['outcome'] != 'complete':
         raise HTTPException(503, 'Model connection failed')
     inference_id = uuid.uuid5(uuid.NAMESPACE_URL, f'ai:{tenant_id}:{actor}:{request_id}')
-    from ai_service.outbox import deliver
-    await deliver(tenant_id, inference_id)
     if row.get('accounting_status') == 'expired_unfunded':
         raise HTTPException(503, 'Measured usage retained; expired reservation requires reconciliation')
     return InferenceResponse(text=result['text'], model=body.model, input_tokens=result['input_tokens'],
