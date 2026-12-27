@@ -34,7 +34,7 @@ dev = [
 packages = ["src/ai_service"]
 
 [tool.hatch.build.targets.sdist]
-include = ["/licenses", "/.github/workflows/third-party-notices", "/LICENSE", "/NOTICE", "/tests_artifacts", "/tests_tools", "/src", "/tests", "/scripts", "/pyproject.toml", "/uv.lock", "/README.md"]
+include = ["/nightly", "/licenses", "/.github/workflows/third-party-notices", "/LICENSE", "/NOTICE", "/tests_artifacts", "/tests_tools", "/src", "/tests", "/scripts", "/pyproject.toml", "/uv.lock", "/README.md"]
 
 [tool.hatch.metadata]
 allow-direct-references = true

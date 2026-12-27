@@ -47,6 +47,7 @@ fi
 .venv/bin/python scripts/verify_preparation_environment.py "$PWD"
 source scripts/test-scope.sh
 uv run --frozen "${run_options[@]}" pytest "${test_selection[@]}"
+uv run --frozen "${run_options[@]}" pytest -q nightly/test_neutral_accounting.py
 uv run --frozen "${run_options[@]}" pytest -q tests_tools
 scratch=$(mktemp -d "${RUNNER_TEMP:-/tmp}/ai-qualification.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
@@ -63,6 +64,8 @@ if (( ${#fixture_wheels[@]} )); then
 fi
 uv pip install --no-config --python "$scratch/venv/bin/python" --no-deps "$scratch"/dist/*.whl
 cp -R tests "$scratch/"
+cp -R nightly "$scratch/"
+(cd "$scratch" && "$scratch/venv/bin/python" -I -m pytest -c /dev/null -o asyncio_mode=auto -o asyncio_default_fixture_loop_scope=function nightly/test_neutral_accounting.py)
 (cd "$scratch" && "$scratch/venv/bin/python" -I -m pytest -c /dev/null -o asyncio_mode=auto -o asyncio_default_fixture_loop_scope=function tests "${test_selection[@]}")
 # Rebuild from the sdist; a checkout must not supply omitted package files.
 uv run --frozen "${run_options[@]}" python - "$scratch" <<'PY'
