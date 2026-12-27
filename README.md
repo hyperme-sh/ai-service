@@ -22,7 +22,7 @@ The service writes inference history and the `tokens.used.v1` outbox event in th
 
 Each push to `main` builds the runtime and allocates the next Git patch tag
 on the major.minor line declared in `pyproject.toml`. CI publishes that version
-to `ghcr.io/hyperme-sh/ai-service/runtime` and `acrfybereus2cg47.azurecr.io/ai-service`. Only the current main revision advances `latest`.
+to `ghcr.io/hyperme-sh/ai-service/runtime` and `<ACR_NAME>.azurecr.io/ai-service`. Only the current main revision advances `latest`.
 Retries reuse the Git tag and copy a missing version from the other registry.
 Registry write failures fail the run. Publication never depends on matching
 image digests. Infra polls for TEST updates and manages production separately.
