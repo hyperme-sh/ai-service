@@ -32,6 +32,8 @@ async def call(tenant, path, *, body=None, params=None, method=None, purchase=Fa
         data = response.json()
         if isinstance(data, dict):
             return data
+    except AccountingError:
+        raise
     except (httpx.HTTPError, ValueError, AttributeError):
         pass
     raise HTTPException(503, "Plane unavailable")
