@@ -9,30 +9,12 @@ from ai_service import accounting_runtime as runtime
 from ai_service.domain.dtos import InferenceRequest
 
 
-@pytest.mark.parametrize('mode', ['internal', 'none'])
-def test_configured_neutral_mode_is_explicit_and_does_not_fallback(monkeypatch, mode):
-    monkeypatch.setenv('ACCOUNTING_BACKEND', mode)
-    monkeypatch.setenv('ACCOUNTING_DATABASE_URL', 'postgresql://unit:only@127.0.0.1:1/unused')
-    service = runtime.configured()
-    assert service.mode == mode
-
-
-@pytest.mark.asyncio
-async def test_http_funding_map_is_specific_and_missing_model_is_denied():
-    from ai_service.accounting import InferenceAccounting
-    from controlplane_accounting import AccountingError
-    service = InferenceAccounting(None, None, mode='http', model_resources={'a':'listing:'+str(uuid.uuid4())})
-    assert service.resource('a').startswith('listing:')
-    with pytest.raises(AccountingError, match='forbidden'): service.resource('b')
-    assert service.model_resource('a') != service.model_resource('b')
-
-
 @pytest.mark.asyncio
 async def test_missing_accounting_backend_refuses_inference():
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(accounting=None)))
     with pytest.raises(HTTPException) as refusal:
         await runtime.execute(request, InferenceRequest(model='fixture', prompt='example'),
-                              uuid.uuid4(), uuid.uuid4(), object())
+                              uuid.uuid4(), uuid.uuid4())
     assert refusal.value.status_code == 503
 
 

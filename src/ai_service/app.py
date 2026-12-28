@@ -9,25 +9,19 @@ from controlplane_api.exceptions import ForbiddenException, UnauthorizedExceptio
 from controlplane_api.logging import configure_logging
 from controlplane_api.utils import get_logger
 from controlplane_api.config import settings
-from api.infrastructure.persistence.db_session import configure_session_maker
 from controlplane_api.service_cors import add_optional_service_cors
 from controlplane_api.health import router as health_router
 from controlplane_api.version import router as version_router
-from controlplane_db.session import normalize_database_url
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from ai_service.infrastructure.event_consumers import build_ai_event_consumers
+from ai_service.infrastructure.event_consumers import router as events_router
 from ai_service.infrastructure.rate_limit import TenantUserRateLimiter
 from ai_service.interfaces.api.routes import router as ai_router
-from ai_service.middleware import AiServiceDbMiddleware
 
 logger = get_logger(__name__)
 
 
 def create_app(
     *,
-    test_event_sink: list | None = None,
-    service_name: str | None = None,
     accounting=None,
 ) -> FastAPI:
 
@@ -36,29 +30,11 @@ def create_app(
         configure_logging()
         from ai_service.accounting_runtime import configured
         app.state.accounting = accounting if accounting is not None else configured()
-        engine = create_async_engine(normalize_database_url(settings.database_url))
-        maker = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
-        configure_session_maker(maker)
-        app.state.async_engine = engine
         app.state.rate_limiter = TenantUserRateLimiter(
             per_minute=settings.ai_rate_limit_per_minute,
         )
 
-        if test_event_sink is None:
-            event_consumer = build_ai_event_consumers(settings.database_url)
-            await event_consumer.start()
-            app.state.event_consumer = event_consumer
-
-        try:
-            yield
-        finally:
-            event_consumer = getattr(app.state, "event_consumer", None)
-            if event_consumer is not None:
-                await event_consumer.stop()
-            await engine.dispose()
-            owner = app.state.accounting
-            if owner is not None and hasattr(owner.backend, "aclose"):
-                await owner.backend.aclose()
+        yield
 
     app = FastAPI(
         lifespan=lifespan,
@@ -105,12 +81,12 @@ def create_app(
 
     app.openapi = custom_openapi
 
-    app.add_middleware(AiServiceDbMiddleware)
+    app.include_router(events_router)
     app.include_router(health_router, prefix="/api/v1")
     app.include_router(version_router)
     app.include_router(ai_router, prefix="/api/v1")
     add_optional_service_cors(app, env_var="AI_SERVICE_CORS_ORIGINS")
-    logger.info("AI service: middleware + /api/v1/ai routes + optional CORS")
+    logger.info("AI service: /api/v1/ai routes + optional CORS")
     from controlplane_api.metrics import install_http_metrics
 
     install_http_metrics(app)

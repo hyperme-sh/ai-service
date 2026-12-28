@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import uuid
+from decimal import Decimal
+from ai_service.plane import call, verify_agent_entitlement
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from sqlalchemy.ext.asyncio import AsyncSession
 
-from controlplane_api.event_types import TOKENS_USED_V1
 from controlplane_api.config import settings
-from api.infrastructure.persistence.db_session import get_db_session
 from auth_service.schemas import AuthMeResponse
 
 from ai_service.deps import get_current_user, require_matched_tenant
@@ -21,9 +20,6 @@ from ai_service.domain.dtos import (
     TenantUsageSummaryResponse,
 )
 from ai_service.infrastructure.acl_client import enforce_acl_http, enforce_rbac_http
-from ai_service.infrastructure.persistence.entitlement_repo import verify_agent_entitlement
-from ai_service.infrastructure.persistence.repos import SqlAiInferenceRepository
-from controlplane_db.models import AiInferenceRecord
 from ai_service.infrastructure.rate_limit import TenantUserRateLimiter
 
 router = APIRouter(prefix="/ai", tags=["AI"])
@@ -57,7 +53,6 @@ async def _execute_inference(
     body: InferenceRequest,
     tenant_id: uuid.UUID,
     me: AuthMeResponse,
-    session: AsyncSession,
 ) -> InferenceResponse:
     actor = _actor_uuid(me)
     if actor is None:
@@ -80,7 +75,6 @@ async def _execute_inference(
 
     if body.purchase_id is not None and body.license_key is not None:
         if not await verify_agent_entitlement(
-            session,
             tenant_id=tenant_id,
             buyer_id=actor,
             purchase_id=body.purchase_id,
@@ -92,21 +86,7 @@ async def _execute_inference(
             )
 
     from ai_service.accounting_runtime import execute
-    return await execute(request, body, tenant_id, actor, session)
-
-
-def _record_to_response(row: AiInferenceRecord) -> InferenceRecordResponse:
-    return InferenceRecordResponse(
-        id=row.id,
-        created_at=row.created_at,
-        user_id=row.user_id,
-        model=row.model,
-        input_tokens=row.input_tokens,
-        output_tokens=row.output_tokens,
-        cost_usd=row.cost_usd,
-        billing_mode=row.billing_mode if row.billing_mode in {"none", "crypto"} else "external",
-        budget_id=row.budget_id,
-    )
+    return await execute(request, body, tenant_id, actor)
 
 
 @router.get(
@@ -118,7 +98,6 @@ async def usage_history(
     request: Request,
     tenant_id: uuid.UUID = Depends(require_matched_tenant),
     me: AuthMeResponse = Depends(get_current_user),
-    session: AsyncSession = Depends(get_db_session),
     limit: int = Query(50, ge=1, le=500, description="Page size"),
     offset: int = Query(0, ge=0, description="Offset"),
     user_id: uuid.UUID | None = Query(
@@ -133,13 +112,14 @@ async def usage_history(
         act="invoke",
     ):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="ACL denied")
-    repo = SqlAiInferenceRepository(session)
-    rows, total = await repo.list_for_tenant(
-        tenant_id, limit=limit, offset=offset, user_id=user_id
-    )
+    params = {"limit": limit, "offset": offset}
+    if user_id is not None:
+        params["user_id"] = str(user_id)
+    page = await call(tenant_id, "usage/history", params=params)
     return InferenceHistoryPage(
-        items=[_record_to_response(r) for r in rows],
-        total=total,
+        items=[InferenceRecordResponse(**row, cost_usd=Decimal(0), billing_mode="none", budget_id=None)
+               for row in page["items"]],
+        total=page["total"],
         limit=limit,
         offset=offset,
     )
@@ -154,7 +134,6 @@ async def usage_summary(
     request: Request,
     tenant_id: uuid.UUID = Depends(require_matched_tenant),
     me: AuthMeResponse = Depends(get_current_user),
-    session: AsyncSession = Depends(get_db_session),
 ):
     if not await enforce_rbac_http(
         request,
@@ -163,8 +142,8 @@ async def usage_summary(
         act="invoke",
     ):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="ACL denied")
-    repo = SqlAiInferenceRepository(session)
-    cost, tin, tout = await repo.tenant_usage_summary(tenant_id)
+    usage = await call(tenant_id, "usage/summary")
+    cost, tin, tout = Decimal(0), usage["input_tokens"], usage["output_tokens"]
     return TenantUsageSummaryResponse(
         total_cost_usd=cost,
         total_input_tokens=tin,
@@ -182,9 +161,8 @@ async def inference(
     body: InferenceRequest,
     tenant_id: uuid.UUID = Depends(require_matched_tenant),
     me: AuthMeResponse = Depends(get_current_user),
-    session: AsyncSession = Depends(get_db_session),
 ):
-    return await _execute_inference(request, body, tenant_id, me, session)
+    return await _execute_inference(request, body, tenant_id, me)
 
 
 @router.post(
@@ -197,6 +175,5 @@ async def complete(
     body: InferenceRequest,
     tenant_id: uuid.UUID = Depends(require_matched_tenant),
     me: AuthMeResponse = Depends(get_current_user),
-    session: AsyncSession = Depends(get_db_session),
 ):
-    return await _execute_inference(request, body, tenant_id, me, session)
+    return await _execute_inference(request, body, tenant_id, me)
