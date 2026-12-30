@@ -1,0 +1,332 @@
+"""Contract tests for POST /internal/v1/reviews."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+import respx
+from fastapi import FastAPI, status
+from fastapi.responses import JSONResponse
+from fastapi.testclient import TestClient
+
+from controlplane_api.exceptions import ForbiddenException
+
+from ai_service.domain.review_dtos import ReviewFinding, ReviewResult
+from ai_service.infrastructure import review_config, review_llm
+from ai_service import review_runtime
+from auth_service.deps import get_access_token_claims
+from ai_service.interfaces.api import internal_reviews
+from ai_service import review_plane
+
+
+def _policy_json() -> str:
+    return json.dumps(
+        {
+            "version": "test-1",
+            "funding": {"enabled": True},
+            "reviewers": [
+                {
+                    "model": "review-model",
+                    "provider": "fixture",
+                    "base_url": "http://review-llm.invalid/v1",
+                    "moderation_permitted": True,
+                    "local_only": False,
+                    "attempt_timeout_seconds": 5,
+                }
+            ],
+        }
+    )
+
+
+def _review_body(**overrides):
+    request_id = overrides.pop("request_id", uuid.uuid4())
+    input_payload = overrides.pop(
+        "input",
+        {"review_input": {"triggered": [], "segments": [{"role": "user", "text": "hello"}]}},
+    )
+    payload = {
+        "request_id": str(request_id),
+        "review_class": "aiuditor.review",
+        "subject": {"tenant_id": str(overrides.pop("tenant_id", uuid.uuid4()))},
+        "input": input_payload,
+    }
+    payload.update(overrides)
+    return payload
+
+
+@pytest.fixture
+def review_app(monkeypatch):
+    monkeypatch.setenv("AI_INTERNAL_REVIEW_CLIENT_ID", "aiuditor-service")
+    monkeypatch.setenv("AI_REVIEW_POLICY_JSON", _policy_json())
+    monkeypatch.setenv("HYPERMESH_PLANE_URL", "http://plane.invalid")
+    monkeypatch.setenv("PLANE_AI_TOKEN", "fixture")
+    app = FastAPI()
+
+    @app.exception_handler(ForbiddenException)
+    async def _forbidden(_request, exc: ForbiddenException) -> JSONResponse:
+        return JSONResponse(status_code=status.HTTP_403_FORBIDDEN, content={"error": exc.message})
+
+    app.include_router(internal_reviews.router, prefix="/internal/v1")
+
+    async def _claims():
+        return {"azp": "aiuditor-service"}
+
+    app.dependency_overrides[get_access_token_claims] = _claims
+    return app
+
+
+@pytest.fixture
+def plane_review_route(respx_mock, review_app):
+    tenant = uuid.uuid4()
+    state = {"stage": None, "attempts": 0, "input_fingerprint": None, "complete": None}
+
+    def handler(request):
+        data = json.loads(request.content)
+        action = data["action"]
+        if action == "read":
+            if state["complete"]:
+                return httpx.Response(200, json=state["complete"])
+            if state["stage"]:
+                return httpx.Response(200, json={"stage": state["stage"], "attempts_started": state["attempts"]})
+            return httpx.Response(404, json={"detail": "not_found"})
+        if action == "prepare":
+            if state["input_fingerprint"] and state["input_fingerprint"] != data["input_fingerprint"]:
+                return httpx.Response(409, json={"detail": "input_conflict"})
+            state["input_fingerprint"] = data["input_fingerprint"]
+            state["stage"] = "prepared"
+            return httpx.Response(200, json={"stage": "prepared"})
+        if action == "begin_attempt":
+            state["attempts"] = data["attempt"]
+            state["stage"] = "running"
+            return httpx.Response(200, json={"accepted": True})
+        if action == "measured":
+            cost = Decimal("0.00042") if data.get("outcome") == "complete" else Decimal(0)
+            platform_only = data.get("platform_only", False)
+            return httpx.Response(
+                200,
+                json={"cost_usd": str(cost), "platform_only": platform_only},
+            )
+        if action == "finish":
+            state["stage"] = "complete"
+            row = {
+                "stage": "complete",
+                "status": data["status"],
+                "reason": data.get("reason"),
+                "attempts": data["attempts"],
+                "model_used": data.get("model_used"),
+                "usage": data["usage"],
+            }
+            if data.get("result"):
+                row["result"] = data["result"]
+            state["complete"] = row
+            return httpx.Response(200, json=row)
+        return httpx.Response(400, json={"detail": "unknown"})
+
+    route = respx_mock.post(url__regex=r"http://plane\.invalid/.*/review-requests/.*").mock(side_effect=handler)
+    return tenant, state, route
+
+
+def test_rejects_non_aiuditor_identity(review_app, plane_review_route):
+    tenant, _, _ = plane_review_route
+    body = _review_body(tenant_id=tenant)
+    async def _other():
+        return {"azp": "other"}
+
+    review_app.dependency_overrides[get_access_token_claims] = _other
+    with TestClient(review_app) as client:
+        response = client.post(
+            "/internal/v1/reviews",
+            json=body,
+            headers={"Authorization": "Bearer x", "X-Tenant-ID": body["subject"]["tenant_id"]},
+        )
+    assert response.status_code == 403
+
+
+def test_missing_review_input_returns_422(review_app, plane_review_route):
+    tenant, _, _ = plane_review_route
+    body = _review_body(tenant_id=tenant, input={"not_review": True})
+    with TestClient(review_app) as client:
+        response = client.post(
+            "/internal/v1/reviews",
+            json=body,
+            headers={"Authorization": "Bearer x", "X-Tenant-ID": body["subject"]["tenant_id"]},
+        )
+    assert response.status_code == 422
+
+
+def test_successful_review_returns_decided(monkeypatch, review_app, plane_review_route):
+    tenant, _, _ = plane_review_route
+    findings = ReviewResult(findings=[ReviewFinding(category="destructive_action", decision="flag")])
+    monkeypatch.setattr(
+        review_runtime,
+        "review_completion",
+        AsyncMock(return_value=(findings, 100, 20)),
+    )
+    body = _review_body(tenant_id=tenant)
+    with TestClient(review_app) as client:
+        response = client.post(
+            "/internal/v1/reviews",
+            json=body,
+            headers={"Authorization": "Bearer x", "X-Tenant-ID": body["subject"]["tenant_id"]},
+        )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["status"] == "decided"
+    assert data["attempts"] == 1
+    assert data["usage"]["input_tokens"] == 100
+    assert Decimal(data["usage"]["cost_usd"]) == Decimal("0.00042")
+
+
+def test_request_id_conflict_returns_409(monkeypatch, review_app, plane_review_route):
+    tenant, state, _ = plane_review_route
+    request_id = uuid.uuid4()
+    state["input_fingerprint"] = "other"
+    state["stage"] = "prepared"
+    body = _review_body(tenant_id=tenant, request_id=request_id)
+    with TestClient(review_app) as client:
+        response = client.post(
+            "/internal/v1/reviews",
+            json=body,
+            headers={"Authorization": "Bearer x", "X-Tenant-ID": body["subject"]["tenant_id"]},
+        )
+    assert response.status_code == 409
+
+
+def test_provider_refusal_without_retry(monkeypatch, review_app, plane_review_route):
+    tenant, _, _ = plane_review_route
+    monkeypatch.setattr(
+        review_runtime,
+        "review_completion",
+        AsyncMock(side_effect=review_llm.ProviderRefusalError("policy")),
+    )
+    body = _review_body(tenant_id=tenant)
+    with TestClient(review_app) as client:
+        response = client.post(
+            "/internal/v1/reviews",
+            json=body,
+            headers={"Authorization": "Bearer x", "X-Tenant-ID": body["subject"]["tenant_id"]},
+        )
+    assert response.json()["status"] == "refused"
+    assert review_runtime.review_completion.await_count == 1
+
+
+def test_retry_once_then_decided(monkeypatch, review_app, plane_review_route):
+    tenant, _, _ = plane_review_route
+    findings = ReviewResult(findings=[])
+    calls = [
+        review_llm.ReviewOutputError("timeout"),
+        (findings, 50, 10),
+    ]
+
+    async def _side_effect(**_kwargs):
+        item = calls.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    monkeypatch.setattr(review_runtime, "review_completion", AsyncMock(side_effect=_side_effect))
+    deadline = (datetime.now(UTC) + timedelta(seconds=60)).isoformat()
+    body = _review_body(tenant_id=tenant, deadline_at=deadline)
+    with TestClient(review_app) as client:
+        response = client.post(
+            "/internal/v1/reviews",
+            json=body,
+            headers={"Authorization": "Bearer x", "X-Tenant-ID": body["subject"]["tenant_id"]},
+        )
+    data = response.json()
+    assert data["status"] == "decided"
+    assert data["attempts"] == 2
+    assert review_runtime.review_completion.await_count == 2
+
+
+def test_internal_evaluation_zero_customer_cost(monkeypatch, review_app, plane_review_route):
+    tenant, _, _ = plane_review_route
+    monkeypatch.setattr(
+        review_runtime,
+        "review_completion",
+        AsyncMock(return_value=(ReviewResult(findings=[]), 10, 5)),
+    )
+    body = _review_body(tenant_id=tenant, review_class="aiuditor.internal_evaluation")
+    with TestClient(review_app) as client:
+        response = client.post(
+            "/internal/v1/reviews",
+            json=body,
+            headers={"Authorization": "Bearer x", "X-Tenant-ID": body["subject"]["tenant_id"]},
+        )
+    data = response.json()
+    assert data["status"] == "decided"
+    assert Decimal(data["usage"]["cost_usd"]) == 0
+
+
+def test_no_qualifying_reviewer_deterministic_only(monkeypatch, review_app, plane_review_route):
+    tenant, _, _ = plane_review_route
+    monkeypatch.setenv("AI_REVIEW_POLICY_JSON", json.dumps({"version": "x", "reviewers": []}))
+    body = _review_body(tenant_id=tenant)
+    with TestClient(review_app) as client:
+        response = client.post(
+            "/internal/v1/reviews",
+            json=body,
+            headers={"Authorization": "Bearer x", "X-Tenant-ID": body["subject"]["tenant_id"]},
+        )
+    assert response.json()["status"] == "deterministic_only"
+    assert response.json()["reason"] == "no_qualifying_reviewer"
+
+
+def test_local_only_requires_local_reviewer(monkeypatch, review_app, plane_review_route):
+    tenant, _, _ = plane_review_route
+    body = _review_body(tenant_id=tenant)
+    body["subject"]["local_only"] = True
+    with TestClient(review_app) as client:
+        response = client.post(
+            "/internal/v1/reviews",
+            json=body,
+            headers={"Authorization": "Bearer x", "X-Tenant-ID": body["subject"]["tenant_id"]},
+        )
+    assert response.json()["reason"] == "no_qualifying_model"
+
+
+def test_funding_exhausted_from_plane(monkeypatch, review_app, plane_review_route):
+    tenant, _, route = plane_review_route
+
+    async def _prepare(*_a, **_k):
+        raise review_plane.ReviewPlaneError("review_funding_exhausted")
+
+    monkeypatch.setattr(review_plane, "prepare", _prepare)
+    body = _review_body(tenant_id=tenant)
+    with TestClient(review_app) as client:
+        response = client.post(
+            "/internal/v1/reviews",
+            json=body,
+            headers={"Authorization": "Bearer x", "X-Tenant-ID": body["subject"]["tenant_id"]},
+        )
+    assert response.json()["status"] == "deterministic_only"
+    assert response.json()["reason"] == "review_funding_exhausted"
+
+
+def test_select_reviewer_skips_without_moderation_flag():
+    policy = review_config.load_review_policy()
+    policy = review_config.ReviewPolicy(
+        version=policy.version,
+        funding_enabled=True,
+        reviewers=(
+            review_config.ReviewerEndpoint(
+                model="m",
+                provider="p",
+                base_url="http://x",
+                api_key="",
+                moderation_permitted=False,
+                local_only=False,
+                max_output_tokens=10,
+                attempt_timeout_seconds=1,
+            ),
+        ),
+        system_prompt="s",
+        prompts_by_version={},
+    )
+    assert review_config.select_reviewer(policy, local_only=False) is None
