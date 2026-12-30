@@ -255,7 +255,7 @@ async def _run_attempts(
             )
             last_result = result
         except ProviderRefusalError as exc:
-            await _record_failure(
+            measured = await _record_failure(
                 tenant_id=tenant_id,
                 body=body,
                 reviewer=reviewer,
@@ -264,6 +264,7 @@ async def _run_attempts(
                 input_tokens=exc.input_tokens,
                 output_tokens=exc.output_tokens,
             )
+            metered_cost += _metered_cost_for_attempt(body.review_class, measured)
             total_input += exc.input_tokens
             total_output += exc.output_tokens
             row = await review_plane.finish(
@@ -275,7 +276,7 @@ async def _run_attempts(
                 model_used=reviewer.model,
                 input_tokens=total_input,
                 output_tokens=total_output,
-                cost_usd=Decimal(0),
+                cost_usd=metered_cost if body.review_class == "aiuditor.review" else Decimal(0),
             )
             return _response_from_plane_metadata(row, body.request_id, result=None)
         except ReviewOutputError as exc:

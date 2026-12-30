@@ -192,7 +192,15 @@ def test_successful_review_returns_decided(monkeypatch, review_app, plane_review
         "review_completion",
         AsyncMock(return_value=(findings, 100, 20)),
     )
-    body = _review_body(tenant_id=tenant)
+    body = _review_body(
+        tenant_id=tenant,
+        input={
+            "review_input": {
+                "triggered": ["destructive_action"],
+                "segments": [{"role": "user", "text": "hello"}],
+            }
+        },
+    )
     with TestClient(review_app) as client:
         response = client.post(
             "/internal/v1/reviews",
@@ -379,6 +387,7 @@ def test_refusal_after_failed_attempt_aggregates_usage(monkeypatch, review_app, 
     assert data["status"] == "refused"
     assert data["usage"]["input_tokens"] == 15
     assert data["usage"]["output_tokens"] == 3
+    assert Decimal(data["usage"]["cost_usd"]) > 0
 
 
 def test_internal_evaluation_begin_attempt_platform_only(monkeypatch, review_app, plane_review_route):
@@ -503,6 +512,59 @@ async def test_http_200_message_refusal_is_refused(monkeypatch):
             system_prompt="test",
             review_input={"segments": []},
         )
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_invalid_usage_field_raises_review_output_error(monkeypatch):
+    monkeypatch.setenv("AI_REVIEW_POLICY_JSON", _policy_json())
+    reviewer = review_config.load_review_policy().reviewers[0]
+    respx.post("http://review-llm.invalid/v1/chat/completions").respond(
+        200,
+        json={
+            "usage": ["not", "an", "object"],
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {"content": json.dumps({"findings": []})},
+                }
+            ],
+        },
+    )
+    with pytest.raises(review_llm.ReviewOutputError) as error:
+        await review_llm.review_completion(
+            reviewer=reviewer,
+            system_prompt="test",
+            review_input={"triggered": [], "segments": []},
+        )
+    assert error.value.args[0] == "invalid_usage"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_incomplete_findings_coverage_raises(monkeypatch):
+    monkeypatch.setenv("AI_REVIEW_POLICY_JSON", _policy_json())
+    reviewer = review_config.load_review_policy().reviewers[0]
+    respx.post("http://review-llm.invalid/v1/chat/completions").respond(
+        200,
+        json={
+            "usage": {"prompt_tokens": 3, "completion_tokens": 1},
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {"content": json.dumps({"findings": []})},
+                }
+            ],
+        },
+    )
+    with pytest.raises(review_llm.ReviewOutputError) as error:
+        await review_llm.review_completion(
+            reviewer=reviewer,
+            system_prompt="test",
+            review_input={"triggered": ["destructive_action"], "segments": []},
+        )
+    assert error.value.args[0] == "invalid_finding_coverage"
+    assert error.value.input_tokens == 3
 
 
 @pytest.mark.asyncio

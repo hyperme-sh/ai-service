@@ -50,8 +50,53 @@ def _looks_like_refusal(status_code: int, body: str) -> bool:
 
 
 def _usage_tokens(data: dict) -> tuple[int, int]:
-    usage = data.get("usage") or {}
-    return int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0)
+    usage = data.get("usage")
+    if usage is None:
+        return 0, 0
+    if not isinstance(usage, dict):
+        raise ReviewOutputError("invalid_usage")
+    try:
+        prompt = usage.get("prompt_tokens")
+        completion = usage.get("completion_tokens")
+        inp = int(prompt) if prompt is not None else 0
+        out = int(completion) if completion is not None else 0
+    except (TypeError, ValueError) as exc:
+        raise ReviewOutputError("invalid_usage") from exc
+    if inp < 0 or out < 0:
+        raise ReviewOutputError("invalid_usage")
+    return inp, out
+
+
+def _required_triggered_categories(review_input: dict[str, Any]) -> set[str]:
+    raw = review_input.get("triggered")
+    if raw is None:
+        return set()
+    if not isinstance(raw, list):
+        raise ReviewOutputError("invalid_triggered")
+    categories: set[str] = set()
+    for item in raw:
+        if isinstance(item, str):
+            category = item.strip()
+        elif isinstance(item, dict):
+            value = item.get("category")
+            category = value.strip() if isinstance(value, str) else ""
+        else:
+            raise ReviewOutputError("invalid_triggered")
+        if not category:
+            raise ReviewOutputError("invalid_triggered")
+        categories.add(category)
+    return categories
+
+
+def _validate_findings_coverage(findings: list[ReviewFinding], review_input: dict[str, Any]) -> None:
+    required = _required_triggered_categories(review_input)
+    reported: set[str] = set()
+    for finding in findings:
+        if finding.category in reported:
+            raise ReviewOutputError("duplicate_finding_category")
+        reported.add(finding.category)
+    if reported != required:
+        raise ReviewOutputError("invalid_finding_coverage")
 
 
 def _message_refused(message: dict) -> bool:
@@ -61,7 +106,7 @@ def _message_refused(message: dict) -> bool:
     return False
 
 
-def _parse_findings(text: str) -> ReviewResult:
+def _parse_findings(text: str, review_input: dict[str, Any]) -> ReviewResult:
     try:
         payload = json.loads(text)
     except json.JSONDecodeError as exc:
@@ -79,6 +124,7 @@ def _parse_findings(text: str) -> ReviewResult:
             findings.append(ReviewFinding.model_validate(item))
         except ValidationError as exc:
             raise ReviewOutputError("invalid_finding_schema") from exc
+    _validate_findings_coverage(findings, review_input)
     return ReviewResult(findings=findings)
 
 
@@ -151,7 +197,7 @@ async def review_completion(
         if not isinstance(content, str):
             raise ReviewOutputError("invalid_content", input_tokens=inp, output_tokens=out)
         try:
-            result = _parse_findings(content)
+            result = _parse_findings(content, review_input)
         except ReviewOutputError as exc:
             exc.input_tokens = inp
             exc.output_tokens = out
