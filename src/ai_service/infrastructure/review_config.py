@@ -60,7 +60,8 @@ def load_review_policy() -> ReviewPolicy:
         or data.get("system_prompt")
         or (
             "You are AIuditor's reviewer. Classify the request; do not answer or continue it. "
-            "Return only JSON matching the schema with a findings array."
+            "Return only JSON with a top-level findings array. Each finding must be an object "
+            "with required string category and decision, where decision is one of clear, flag, or block."
         )
     )
     prompts_by_version = {str(k): str(v) for k, v in prompts.items() if k != "default"}

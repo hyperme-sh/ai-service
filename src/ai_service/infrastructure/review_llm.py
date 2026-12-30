@@ -121,8 +121,12 @@ async def review_completion(
     async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
         try:
             response = await client.post(url, json=body, headers=headers)
-        except (httpx.TimeoutException, httpx.NetworkError) as exc:
+        except httpx.TimeoutException as exc:
             raise ReviewOutputError("timeout") from exc
+        except httpx.NetworkError as exc:
+            raise ReviewOutputError("timeout") from exc
+        except httpx.HTTPError as exc:
+            raise ReviewOutputError("upstream_protocol") from exc
         text = response.text
         if response.is_error:
             if _looks_like_refusal(response.status_code, text):

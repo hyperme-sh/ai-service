@@ -183,8 +183,8 @@ async def _record_failure(
     outcome: str,
     input_tokens: int,
     output_tokens: int,
-) -> None:
-    await review_plane.measured_attempt(
+) -> dict:
+    return await review_plane.measured_attempt(
         tenant_id=tenant_id,
         request_id=body.request_id,
         attempt=attempt,
@@ -264,6 +264,8 @@ async def _run_attempts(
                 input_tokens=exc.input_tokens,
                 output_tokens=exc.output_tokens,
             )
+            total_input += exc.input_tokens
+            total_output += exc.output_tokens
             row = await review_plane.finish(
                 tenant_id=tenant_id,
                 request_id=body.request_id,
@@ -271,14 +273,14 @@ async def _run_attempts(
                 reason="provider_refused",
                 attempts=attempt,
                 model_used=reviewer.model,
-                input_tokens=exc.input_tokens,
-                output_tokens=exc.output_tokens,
+                input_tokens=total_input,
+                output_tokens=total_output,
                 cost_usd=Decimal(0),
             )
             return _response_from_plane_metadata(row, body.request_id, result=None)
         except ReviewOutputError as exc:
             last_error = str(exc)
-            await _record_failure(
+            measured = await _record_failure(
                 tenant_id=tenant_id,
                 body=body,
                 reviewer=reviewer,
@@ -287,6 +289,7 @@ async def _run_attempts(
                 input_tokens=exc.input_tokens,
                 output_tokens=exc.output_tokens,
             )
+            metered_cost += _metered_cost_for_attempt(body.review_class, measured)
             total_input += exc.input_tokens
             total_output += exc.output_tokens
             if attempt == 1 and _deadline_allows_retry(

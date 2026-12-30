@@ -335,8 +335,11 @@ def test_retry_once_then_decided(monkeypatch, review_app, plane_review_route):
 
 def test_invalid_schema_retries_then_unavailable(monkeypatch, review_app, plane_review_route):
     tenant, _state = plane_review_route
-    err = review_llm.ReviewOutputError("invalid_finding_schema", input_tokens=30, output_tokens=2)
-    monkeypatch.setattr(review_runtime, "review_completion", AsyncMock(side_effect=err))
+    errors = [
+        review_llm.ReviewOutputError("invalid_finding_schema", input_tokens=30, output_tokens=2),
+        review_llm.ReviewOutputError("invalid_finding_schema", input_tokens=5, output_tokens=1),
+    ]
+    monkeypatch.setattr(review_runtime, "review_completion", AsyncMock(side_effect=errors))
     deadline = (datetime.now(UTC) + timedelta(seconds=60)).isoformat()
     body = _review_body(tenant_id=tenant, deadline_at=deadline)
     with TestClient(review_app) as client:
@@ -348,6 +351,34 @@ def test_invalid_schema_retries_then_unavailable(monkeypatch, review_app, plane_
     data = response.json()
     assert data["status"] == "unavailable"
     assert review_runtime.review_completion.await_count == 2
+    assert data["usage"]["input_tokens"] == 35
+    assert Decimal(data["usage"]["cost_usd"]) > 0
+
+
+def test_refusal_after_failed_attempt_aggregates_usage(monkeypatch, review_app, plane_review_route):
+    tenant, _state = plane_review_route
+    sequence = [
+        review_llm.ReviewOutputError("invalid_json", input_tokens=10, output_tokens=2),
+        review_llm.ProviderRefusalError("policy", input_tokens=5, output_tokens=1),
+    ]
+
+    async def _side_effect(**_kwargs):
+        item = sequence.pop(0)
+        raise item
+
+    monkeypatch.setattr(review_runtime, "review_completion", AsyncMock(side_effect=_side_effect))
+    deadline = (datetime.now(UTC) + timedelta(seconds=60)).isoformat()
+    body = _review_body(tenant_id=tenant, deadline_at=deadline)
+    with TestClient(review_app) as client:
+        response = client.post(
+            "/internal/v1/reviews",
+            json=body,
+            headers={"Authorization": "Bearer x", "X-Tenant-ID": body["subject"]["tenant_id"]},
+        )
+    data = response.json()
+    assert data["status"] == "refused"
+    assert data["usage"]["input_tokens"] == 15
+    assert data["usage"]["output_tokens"] == 3
 
 
 def test_internal_evaluation_begin_attempt_platform_only(monkeypatch, review_app, plane_review_route):
