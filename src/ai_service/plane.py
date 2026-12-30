@@ -24,6 +24,13 @@ async def call(tenant, path, *, body=None, params=None, method=None, purchase=Fa
             detail = response.json().get("detail")
             if isinstance(detail, str) and ERROR_STATUS.get(detail) == response.status_code:
                 raise AccountingError(detail)
+        if response.is_error and path.startswith("review-requests/"):
+            try:
+                detail = response.json().get("detail")
+            except ValueError:
+                detail = None
+            if isinstance(detail, str):
+                raise HTTPException(response.status_code, detail)
         if response.status_code == 409:
             raise HTTPException(409, "Conflicting Plane operation")
         response.raise_for_status()
