@@ -9,9 +9,6 @@ from typing import Any
 from fastapi import HTTPException
 
 from ai_service import plane
-from ai_service.domain.review_dtos import ReviewResult
-
-
 class ReviewPlaneError(Exception):
     def __init__(self, code: str, *, status_code: int = 409) -> None:
         super().__init__(code)
@@ -111,25 +108,23 @@ async def finish(
     request_id: uuid.UUID,
     status: str,
     reason: str | None,
-    result: ReviewResult | None,
     attempts: int,
     model_used: str | None,
     input_tokens: int,
     output_tokens: int,
     cost_usd: Decimal,
 ) -> dict[str, Any]:
-    payload: dict[str, Any] = {
-        "action": "finish",
-        "status": status,
-        "reason": reason,
-        "attempts": attempts,
-        "model_used": model_used,
-        "usage": {
+    return await command(
+        tenant_id,
+        request_id,
+        action="finish",
+        status=status,
+        reason=reason,
+        attempts=attempts,
+        model_used=model_used,
+        usage={
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
             "cost_usd": str(cost_usd),
         },
-    }
-    if result is not None:
-        payload["result"] = result.model_dump()
-    return await command(tenant_id, request_id, **payload)
+    )

@@ -6,6 +6,7 @@ import json
 from typing import Any
 
 import httpx
+from pydantic import ValidationError
 
 from ai_service.domain.review_dtos import ReviewFinding, ReviewResult
 from ai_service.infrastructure.review_config import ReviewerEndpoint
@@ -14,9 +15,19 @@ from ai_service.infrastructure.review_config import ReviewerEndpoint
 class ProviderRefusalError(Exception):
     """The provider refused to moderate the supplied content."""
 
+    def __init__(self, message: str, *, input_tokens: int = 0, output_tokens: int = 0) -> None:
+        super().__init__(message)
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
+
 
 class ReviewOutputError(Exception):
     """Reviewer returned an unusable outcome."""
+
+    def __init__(self, code: str, *, input_tokens: int = 0, output_tokens: int = 0) -> None:
+        super().__init__(code)
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
 
 
 _REFUSAL_MARKERS = (
@@ -28,11 +39,25 @@ _REFUSAL_MARKERS = (
     "refused",
 )
 
+_REFUSAL_FINISH_REASONS = frozenset({"content_filter"})
+
 
 def _looks_like_refusal(status_code: int, body: str) -> bool:
     if status_code in (400, 403, 422):
         lowered = body.lower()
         return any(marker in lowered for marker in _REFUSAL_MARKERS)
+    return False
+
+
+def _usage_tokens(data: dict) -> tuple[int, int]:
+    usage = data.get("usage") or {}
+    return int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0)
+
+
+def _message_refused(message: dict) -> bool:
+    refusal = message.get("refusal")
+    if refusal is not None and str(refusal).strip():
+        return True
     return False
 
 
@@ -50,8 +75,24 @@ def _parse_findings(text: str) -> ReviewResult:
     for item in raw:
         if not isinstance(item, dict):
             raise ReviewOutputError("invalid_finding")
-        findings.append(ReviewFinding.model_validate(item))
+        try:
+            findings.append(ReviewFinding.model_validate(item))
+        except ValidationError as exc:
+            raise ReviewOutputError("invalid_finding_schema") from exc
     return ReviewResult(findings=findings)
+
+
+def _extract_choice(data: dict) -> tuple[dict, dict]:
+    try:
+        choice = data["choices"][0]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise ReviewOutputError("invalid_upstream") from exc
+    if not isinstance(choice, dict):
+        raise ReviewOutputError("invalid_upstream")
+    message = choice.get("message")
+    if not isinstance(message, dict):
+        raise ReviewOutputError("invalid_upstream")
+    return choice, message
 
 
 async def review_completion(
@@ -91,10 +132,24 @@ async def review_completion(
             data = response.json()
         except ValueError as exc:
             raise ReviewOutputError("invalid_upstream") from exc
-    content = data["choices"][0]["message"]["content"]
-    if not isinstance(content, str):
-        raise ReviewOutputError("invalid_content")
-    usage = data.get("usage") or {}
-    inp = int(usage.get("prompt_tokens") or 0)
-    out = int(usage.get("completion_tokens") or 0)
-    return _parse_findings(content), inp, out
+        if not isinstance(data, dict):
+            raise ReviewOutputError("invalid_upstream")
+        inp, out = _usage_tokens(data)
+        try:
+            choice, message = _extract_choice(data)
+        except ReviewOutputError as exc:
+            exc.input_tokens = inp
+            exc.output_tokens = out
+            raise
+        if choice.get("finish_reason") in _REFUSAL_FINISH_REASONS or _message_refused(message):
+            raise ProviderRefusalError("provider_refused", input_tokens=inp, output_tokens=out)
+        content = message.get("content")
+        if not isinstance(content, str):
+            raise ReviewOutputError("invalid_content", input_tokens=inp, output_tokens=out)
+        try:
+            result = _parse_findings(content)
+        except ReviewOutputError as exc:
+            exc.input_tokens = inp
+            exc.output_tokens = out
+            raise
+        return result, inp, out

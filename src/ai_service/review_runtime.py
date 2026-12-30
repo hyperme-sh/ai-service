@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import uuid
@@ -29,16 +28,6 @@ from ai_service.infrastructure.review_llm import (
     review_completion,
 )
 from ai_service import review_plane
-
-_SESSION_LOCKS: dict[str, asyncio.Lock] = {}
-
-
-def _session_lock(key: str) -> asyncio.Lock:
-    lock = _SESSION_LOCKS.get(key)
-    if lock is None:
-        lock = asyncio.Lock()
-        _SESSION_LOCKS[key] = lock
-    return lock
 
 
 def _fingerprint_input(body: ReviewRequest) -> str:
@@ -70,10 +59,14 @@ def _cost_from_row(row: dict) -> Decimal:
     return Decimal(0)
 
 
-def _response_from_finish(row: dict, request_id: uuid.UUID) -> ReviewResponse:
+def _assert_fingerprint(session: dict, fingerprint: str) -> None:
+    stored = session.get("input_fingerprint")
+    if stored is not None and stored != fingerprint:
+        raise HTTPException(409, "Request ID reused with different input")
+
+
+def _response_from_plane_metadata(row: dict, request_id: uuid.UUID, *, result: ReviewResult | None) -> ReviewResponse:
     usage_row = row.get("usage") or {}
-    result_payload = row.get("result")
-    result = ReviewResult.model_validate(result_payload) if result_payload else None
     return ReviewResponse(
         request_id=request_id,
         status=row["status"],
@@ -93,9 +86,7 @@ async def execute_review(body: ReviewRequest) -> ReviewResponse:
     _validate_review_input(body)
     tenant_id = body.subject.tenant_id
     fingerprint = _fingerprint_input(body)
-    lock_key = f"{tenant_id}:{body.request_id}"
-    async with _session_lock(lock_key):
-        return await _execute_review_locked(body, tenant_id, fingerprint)
+    return await _execute_review_locked(body, tenant_id, fingerprint)
 
 
 async def _execute_review_locked(
@@ -104,10 +95,13 @@ async def _execute_review_locked(
     fingerprint: str,
 ) -> ReviewResponse:
     existing = await review_plane.read(tenant_id, body.request_id)
-    if existing and existing.get("stage") == "complete":
-        return _response_from_finish(existing, body.request_id)
-    if existing and existing.get("input_fingerprint") not in (None, fingerprint):
-        raise HTTPException(409, "Request ID reused with different input")
+    if existing is not None:
+        _assert_fingerprint(existing, fingerprint)
+        if existing.get("stage") == "complete":
+            # Plane holds status and metering only; AIuditor stores findings (#18, plane#218).
+            return _response_from_plane_metadata(existing, body.request_id, result=None)
+        if existing.get("stage") in ("running", "prepared"):
+            raise HTTPException(409, "Review request is already in progress")
 
     policy = load_review_policy()
     try:
@@ -121,10 +115,13 @@ async def _execute_review_locked(
     except review_plane.ReviewPlaneError as exc:
         if exc.code == "input_conflict":
             raise HTTPException(409, "Request ID reused with different input") from exc
+        if exc.code == "attempt_conflict":
+            raise HTTPException(409, "Review request is already in progress") from exc
         return await _finish_deterministic(tenant_id, body, reason="review_funding_exhausted")
 
+    _assert_fingerprint(session, fingerprint)
     if session.get("stage") == "complete":
-        return _response_from_finish(session, body.request_id)
+        return _response_from_plane_metadata(session, body.request_id, result=None)
 
     reviewer = select_reviewer(policy, local_only=body.subject.local_only)
     if reviewer is None:
@@ -148,27 +145,57 @@ async def _finish_deterministic(
         request_id=body.request_id,
         status="deterministic_only",
         reason=reason,
-        result=None,
         attempts=0,
         model_used=None,
         input_tokens=0,
         output_tokens=0,
         cost_usd=Decimal(0),
     )
-    return _response_from_finish(row, body.request_id)
+    return _response_from_plane_metadata(row, body.request_id, result=None)
 
 
-def _metered_cost_for_attempt(
-    review_class: str,
-    *,
-    attempt: int,
-    measured: dict,
-) -> Decimal:
+def _metered_cost_for_attempt(review_class: str, measured: dict) -> Decimal:
     if review_class != "aiuditor.review":
         return Decimal(0)
     if measured.get("platform_only"):
         return Decimal(0)
     return _cost_from_row(measured)
+
+
+def _begin_platform_only(review_class: str) -> bool:
+    return review_class == "aiuditor.internal_evaluation"
+
+
+def _measured_platform_only(review_class: str, *, attempt: int, failed: bool) -> bool:
+    if review_class == "aiuditor.internal_evaluation":
+        return True
+    if review_class == "aiuditor.review" and failed and attempt == 1:
+        return True
+    return False
+
+
+async def _record_failure(
+    *,
+    tenant_id: uuid.UUID,
+    body: ReviewRequest,
+    reviewer: ReviewerEndpoint,
+    attempt: int,
+    outcome: str,
+    input_tokens: int,
+    output_tokens: int,
+) -> None:
+    await review_plane.measured_attempt(
+        tenant_id=tenant_id,
+        request_id=body.request_id,
+        attempt=attempt,
+        outcome=outcome,
+        model=reviewer.model,
+        provider=reviewer.provider,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cost_usd=Decimal(0),
+        platform_only=_measured_platform_only(body.review_class, attempt=attempt, failed=True),
+    )
 
 
 async def _run_attempts(
@@ -187,19 +214,19 @@ async def _run_attempts(
             request_id=body.request_id,
             status="unavailable",
             reason="attempts_exhausted",
-            result=None,
             attempts=2,
             model_used=reviewer.model,
             input_tokens=0,
             output_tokens=0,
             cost_usd=Decimal(0),
         )
-        return _response_from_finish(row, body.request_id)
+        return _response_from_plane_metadata(row, body.request_id, result=None)
 
     total_input = 0
     total_output = 0
     metered_cost = Decimal(0)
     last_error: str | None = None
+    last_result: ReviewResult | None = None
 
     while attempt <= 2:
         if attempt == 2 and not _deadline_allows_retry(
@@ -208,12 +235,17 @@ async def _run_attempts(
         ):
             break
 
-        await review_plane.begin_attempt(
-            tenant_id=tenant_id,
-            request_id=body.request_id,
-            attempt=attempt,
-            platform_only=False,
-        )
+        try:
+            await review_plane.begin_attempt(
+                tenant_id=tenant_id,
+                request_id=body.request_id,
+                attempt=attempt,
+                platform_only=_begin_platform_only(body.review_class),
+            )
+        except review_plane.ReviewPlaneError as exc:
+            if exc.code == "attempt_conflict":
+                raise HTTPException(409, "Review request is already in progress") from exc
+            raise
 
         try:
             result, inp, out = await review_completion(
@@ -221,49 +253,42 @@ async def _run_attempts(
                 system_prompt=system_prompt,
                 review_input=review_input,
             )
-        except ProviderRefusalError:
-            await review_plane.measured_attempt(
+            last_result = result
+        except ProviderRefusalError as exc:
+            await _record_failure(
                 tenant_id=tenant_id,
-                request_id=body.request_id,
+                body=body,
+                reviewer=reviewer,
                 attempt=attempt,
                 outcome="refused",
-                model=reviewer.model,
-                provider=reviewer.provider,
-                input_tokens=0,
-                output_tokens=0,
-                cost_usd=Decimal(0),
-                platform_only=False,
+                input_tokens=exc.input_tokens,
+                output_tokens=exc.output_tokens,
             )
             row = await review_plane.finish(
                 tenant_id=tenant_id,
                 request_id=body.request_id,
                 status="refused",
                 reason="provider_refused",
-                result=None,
                 attempts=attempt,
                 model_used=reviewer.model,
-                input_tokens=0,
-                output_tokens=0,
+                input_tokens=exc.input_tokens,
+                output_tokens=exc.output_tokens,
                 cost_usd=Decimal(0),
             )
-            return _response_from_finish(row, body.request_id)
+            return _response_from_plane_metadata(row, body.request_id, result=None)
         except ReviewOutputError as exc:
             last_error = str(exc)
-            platform_only = body.review_class == "aiuditor.internal_evaluation" or (
-                body.review_class == "aiuditor.review" and attempt == 1
-            )
-            await review_plane.measured_attempt(
+            await _record_failure(
                 tenant_id=tenant_id,
-                request_id=body.request_id,
+                body=body,
+                reviewer=reviewer,
                 attempt=attempt,
                 outcome=last_error,
-                model=reviewer.model,
-                provider=reviewer.provider,
-                input_tokens=0,
-                output_tokens=0,
-                cost_usd=Decimal(0),
-                platform_only=platform_only,
+                input_tokens=exc.input_tokens,
+                output_tokens=exc.output_tokens,
             )
+            total_input += exc.input_tokens
+            total_output += exc.output_tokens
             if attempt == 1 and _deadline_allows_retry(
                 body.deadline_at,
                 reserve_seconds=reviewer.attempt_timeout_seconds,
@@ -275,14 +300,13 @@ async def _run_attempts(
                 request_id=body.request_id,
                 status="unavailable",
                 reason=last_error,
-                result=None,
                 attempts=attempt,
                 model_used=reviewer.model,
                 input_tokens=total_input,
                 output_tokens=total_output,
                 cost_usd=metered_cost,
             )
-            return _response_from_finish(row, body.request_id)
+            return _response_from_plane_metadata(row, body.request_id, result=None)
 
         measured = await review_plane.measured_attempt(
             tenant_id=tenant_id,
@@ -294,9 +318,9 @@ async def _run_attempts(
             input_tokens=inp,
             output_tokens=out,
             cost_usd=Decimal(0),
-            platform_only=body.review_class == "aiuditor.internal_evaluation",
+            platform_only=_measured_platform_only(body.review_class, attempt=attempt, failed=False),
         )
-        metered_cost += _metered_cost_for_attempt(body.review_class, attempt=attempt, measured=measured)
+        metered_cost += _metered_cost_for_attempt(body.review_class, measured)
         total_input += inp
         total_output += out
         row = await review_plane.finish(
@@ -304,25 +328,23 @@ async def _run_attempts(
             request_id=body.request_id,
             status="decided",
             reason=None,
-            result=result,
             attempts=attempt,
             model_used=reviewer.model,
             input_tokens=total_input,
             output_tokens=total_output,
-            cost_usd=metered_cost,
+            cost_usd=metered_cost if body.review_class == "aiuditor.review" else Decimal(0),
         )
-        return _response_from_finish(row, body.request_id)
+        return _response_from_plane_metadata(row, body.request_id, result=last_result)
 
     row = await review_plane.finish(
         tenant_id=tenant_id,
         request_id=body.request_id,
         status="unavailable",
         reason=last_error or "deadline_exceeded",
-        result=None,
         attempts=min(attempt, 2),
         model_used=reviewer.model,
         input_tokens=total_input,
         output_tokens=total_output,
         cost_usd=metered_cost,
     )
-    return _response_from_finish(row, body.request_id)
+    return _response_from_plane_metadata(row, body.request_id, result=None)
