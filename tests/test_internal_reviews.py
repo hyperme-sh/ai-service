@@ -569,6 +569,50 @@ def test_registry_selects_cheaper_model(monkeypatch, review_app, plane_review_ro
     assert state["finish_payloads"][-1]["model_used"] == "review-model"
 
 
+def test_prepared_retry_honors_plane_funding_disable(monkeypatch, review_app, plane_review_route, respx_mock):
+    tenant, state = plane_review_route
+    monkeypatch.setenv("AI_REVIEW_POLICY_JSON", _registry_policy())
+    body = _review_body(tenant_id=tenant)
+    fingerprint = _fingerprint_for_body(body)
+    state["stage"] = "prepared"
+    state["input_fingerprint"] = fingerprint
+    state["attempts"] = 0
+    async def _prepare(*_a, **_k):
+        raise review_plane.ReviewPlaneError("review_funding_exhausted")
+
+    mock_completion = AsyncMock()
+    monkeypatch.setattr(review_plane, "prepare", _prepare)
+    monkeypatch.setattr(review_runtime, "review_completion", mock_completion)
+
+    def rates_handler(_request):
+        return httpx.Response(
+            200,
+            json={
+                "models": {
+                    "review-model": {
+                        "input_per_million": "1",
+                        "output_per_million": "1",
+                        "complete_flat_usd": "0",
+                        "via_default": False,
+                    }
+                }
+            },
+        )
+
+    respx_mock.post(url__regex=r"http://plane\.invalid/.*/model-rates").mock(side_effect=rates_handler)
+    with TestClient(review_app) as client:
+        response = client.post(
+            "/internal/v1/reviews",
+            json=body,
+            headers={"Authorization": "Bearer x", "X-Tenant-ID": body["subject"]["tenant_id"]},
+        )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["status"] == "deterministic_only"
+    assert data["reason"] == "review_funding_exhausted"
+    mock_completion.assert_not_awaited()
+
+
 def test_plane_funding_exhausted_before_rate_lookup_rules_only(monkeypatch, review_app, plane_review_route):
     tenant, _state = plane_review_route
     monkeypatch.setenv("AI_REVIEW_POLICY_JSON", _registry_policy())

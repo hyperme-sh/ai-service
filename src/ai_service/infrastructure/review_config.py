@@ -171,10 +171,7 @@ def select_reviewer(policy: ReviewPolicy, *, local_only: bool) -> ReviewerEndpoi
     for reviewer in policy.reviewers:
         if not reviewer.moderation_permitted:
             continue
-        if local_only:
-            if not reviewer.local_only:
-                continue
-        elif reviewer.local_only:
+        if local_only and not reviewer.local_only:
             continue
         return reviewer
     return None

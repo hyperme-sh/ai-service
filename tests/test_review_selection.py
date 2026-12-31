@@ -9,6 +9,7 @@ from decimal import Decimal
 import pytest
 
 from ai_service.infrastructure import review_config
+from ai_service.infrastructure.review_config import select_reviewer
 from ai_service.infrastructure.review_selection import (
     ModelRateQuote,
     estimated_attempt_cost,
@@ -114,7 +115,7 @@ def test_local_only_allows_local_reviewer_when_remote_inference_forbidden():
     qualified = qualify_reviewers(policy, local_only=True, review_class="aiuditor.review")
     assert [r.model for r in qualified] == ["local"]
     remote_qualified = qualify_reviewers(policy, local_only=False, review_class="aiuditor.review")
-    assert remote_qualified == []
+    assert [r.model for r in remote_qualified] == ["local"]
 
 
 def test_qualify_respects_capability_floor_and_data_handling():
@@ -135,9 +136,18 @@ def test_qualify_respects_capability_floor_and_data_handling():
         registry={"aiuditor_capability_floor": {"reasoning": 2}},
     )
     qualified = qualify_reviewers(policy, local_only=False, review_class="aiuditor.review")
-    assert [r.model for r in qualified] == ["high"]
+    assert [r.model for r in qualified] == ["high", "local"]
     local_only = qualify_reviewers(policy, local_only=True, review_class="aiuditor.review")
     assert [r.model for r in local_only] == ["local"]
+
+
+def test_non_local_request_may_use_local_reviewer():
+    remote = _endpoint(model="remote", local_only=False)
+    local = _endpoint(model="local", local_only=True)
+    policy = _policy(remote, local)
+    assert select_reviewer(policy, local_only=False) is remote
+    policy_local_first = _policy(local, remote)
+    assert select_reviewer(policy_local_first, local_only=False) is local
 
 
 def test_select_cheapest_prefers_self_hosted_pool():

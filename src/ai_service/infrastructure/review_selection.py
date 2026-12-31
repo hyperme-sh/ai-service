@@ -67,10 +67,7 @@ def qualify_reviewers(
             continue
         if not meets_data_handling(reviewer, local_only=local_only):
             continue
-        if local_only:
-            if not reviewer.local_only:
-                continue
-        elif reviewer.local_only:
+        if local_only and not reviewer.local_only:
             continue
         if not meets_capability_floor(reviewer, floor):
             continue

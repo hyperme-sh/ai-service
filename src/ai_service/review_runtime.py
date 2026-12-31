@@ -122,19 +122,21 @@ async def _execute_review_locked(
             return await _finish_deterministic(tenant_id, body, reason="review_funding_exhausted")
         return await _finish_deterministic(tenant_id, body, reason="review_funding_exhausted")
 
-    if (
-        policy.registry is not None
-        and body.review_class == "aiuditor.review"
-        and prepared_session is None
-    ):
+    registry_customer_review = (
+        policy.registry is not None and body.review_class == "aiuditor.review"
+    )
+    if registry_customer_review:
         plane_prepared = await _prepare_session(
             tenant_id,
             body,
             fingerprint,
-            existing_prepared=None,
+            existing_prepared=prepared_session,
+            require_plane_call=True,
         )
         if plane_prepared is None:
             return await _finish_deterministic(tenant_id, body, reason="review_funding_exhausted")
+        if plane_prepared.get("stage") == "complete":
+            return _response_from_plane_metadata(plane_prepared, body.request_id, result=None)
         prepared_session = plane_prepared
 
     try:
@@ -150,6 +152,21 @@ async def _execute_review_locked(
         raise
 
     if reviewer is None:
+        if not registry_customer_review:
+            prepared = await _prepare_session(
+                tenant_id,
+                body,
+                fingerprint,
+                existing_prepared=prepared_session,
+            )
+            if prepared is None:
+                return await _finish_deterministic(tenant_id, body, reason="review_funding_exhausted")
+        reason = "no_qualifying_model" if body.subject.local_only else "no_qualifying_reviewer"
+        return await _finish_deterministic(tenant_id, body, reason=reason)
+
+    if registry_customer_review and prepared_session is not None:
+        session = prepared_session
+    else:
         prepared = await _prepare_session(
             tenant_id,
             body,
@@ -158,18 +175,7 @@ async def _execute_review_locked(
         )
         if prepared is None:
             return await _finish_deterministic(tenant_id, body, reason="review_funding_exhausted")
-        reason = "no_qualifying_model" if body.subject.local_only else "no_qualifying_reviewer"
-        return await _finish_deterministic(tenant_id, body, reason=reason)
-
-    prepared = await _prepare_session(
-        tenant_id,
-        body,
-        fingerprint,
-        existing_prepared=prepared_session,
-    )
-    if prepared is None:
-        return await _finish_deterministic(tenant_id, body, reason="review_funding_exhausted")
-    session = prepared
+        session = prepared
     if session.get("stage") == "complete":
         return _response_from_plane_metadata(session, body.request_id, result=None)
 
@@ -182,6 +188,7 @@ async def _prepare_session(
     fingerprint: str,
     *,
     existing_prepared: dict | None,
+    require_plane_call: bool = False,
 ) -> dict | None:
     try:
         return await _ensure_prepared(
@@ -189,6 +196,7 @@ async def _prepare_session(
             body,
             fingerprint,
             existing_prepared=existing_prepared,
+            require_plane_call=require_plane_call,
         )
     except review_plane.ReviewPlaneError as exc:
         if exc.code == "review_funding_exhausted":
@@ -202,8 +210,9 @@ async def _ensure_prepared(
     fingerprint: str,
     *,
     existing_prepared: dict | None,
+    require_plane_call: bool = False,
 ) -> dict:
-    if existing_prepared is not None:
+    if existing_prepared is not None and not require_plane_call:
         _assert_fingerprint(existing_prepared, fingerprint)
         return existing_prepared
     try:
