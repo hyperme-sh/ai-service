@@ -141,12 +141,12 @@ def _extract_choice(data: dict) -> tuple[dict, dict]:
     return choice, message
 
 
-async def review_completion(
+async def structured_completion(
     *,
     reviewer: ReviewerEndpoint,
     system_prompt: str,
     review_input: dict[str, Any],
-) -> tuple[ReviewResult, int, int]:
+) -> tuple[str, int, int]:
     url = reviewer.base_url.rstrip("/") + "/chat/completions"
     headers: dict[str, str] = {"Content-Type": "application/json"}
     if reviewer.api_key:
@@ -196,10 +196,22 @@ async def review_completion(
         content = message.get("content")
         if not isinstance(content, str):
             raise ReviewOutputError("invalid_content", input_tokens=inp, output_tokens=out)
-        try:
-            result = _parse_findings(content, review_input)
-        except ReviewOutputError as exc:
-            exc.input_tokens = inp
-            exc.output_tokens = out
-            raise
-        return result, inp, out
+        return content, inp, out
+
+
+async def review_completion(
+    *,
+    reviewer: ReviewerEndpoint,
+    system_prompt: str,
+    review_input: dict[str, Any],
+) -> tuple[ReviewResult, int, int]:
+    content, inp, out = await structured_completion(
+        reviewer=reviewer, system_prompt=system_prompt, review_input=review_input,
+    )
+    try:
+        result = _parse_findings(content, review_input)
+    except ReviewOutputError as exc:
+        exc.input_tokens = inp
+        exc.output_tokens = out
+        raise
+    return result, inp, out

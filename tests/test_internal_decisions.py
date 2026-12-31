@@ -1,0 +1,133 @@
+import json
+import uuid
+from unittest.mock import AsyncMock
+
+import pytest
+from auth_service.deps import get_access_token_claims
+from controlplane_api.exceptions import ForbiddenException
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+from fastapi.testclient import TestClient
+
+from ai_service import decision_runtime as runtime
+from ai_service.infrastructure import decision_policy, review_llm
+from ai_service.interfaces.api import internal_decisions, internal_reviews
+
+PATH = "/internal/v1/decisions"
+REVIEW = "decision.model_review"
+
+
+@pytest.fixture
+def operation(monkeypatch):
+    app = FastAPI()
+    app.include_router(internal_decisions.router, prefix="/internal/v1")
+    app.include_router(internal_reviews.router, prefix="/internal/v1")
+    app.add_exception_handler(ForbiddenException, lambda *_: JSONResponse({}, status_code=403))
+    claims = {"azp": "conductor-test"}
+    app.dependency_overrides[get_access_token_claims] = lambda: claims
+    monkeypatch.setenv("AI_CONDUCTOR_CLIENT_ID", claims["azp"])
+    monkeypatch.setenv("AI_INTERNAL_REVIEW_CLIENT_ID", "auditor")
+    tenant = str(uuid.uuid4())
+    body = {
+        "request_id": str(uuid.uuid4()), "decision_class": REVIEW,
+        "subject": {"tenant_id": tenant},
+        "input": {"prompt_class": "chat", "current_model": "route", "candidates": [
+            {"tier": "standard", "model_id": "route", "provider": "fixture", "locality": "remote"},
+        ]},
+    }
+    return TestClient(app, headers={"X-Tenant-ID": tenant}), claims, body
+
+
+@pytest.mark.parametrize("identity", ["auditor", "unknown", "pricing", ""])
+def test_caller(operation, identity):
+    client, claims, body = operation
+    claims["azp"] = identity
+    assert client.post(PATH, json=body).status_code == 403
+
+
+def test_scope(operation):
+    client, _, body = operation
+    for name in ("model_selection", "pricing_advice", "placement_advice"):
+        assert client.post(PATH, json=dict(body, decision_class="decision." + name)).status_code == 403
+    for key in ("payer", "verdict", "allowed_models"):
+        assert client.post(PATH, json={**body, key: "untrusted"}).status_code == 422
+    assert client.post(PATH, json=body, headers={"X-Tenant-ID": str(uuid.uuid4())}).status_code == 403
+
+
+@pytest.fixture
+def services(monkeypatch):
+    monkeypatch.setenv("AI_REVIEW_POLICY_JSON", json.dumps({
+        "version": "1",
+        "registry": {"decision_capability_floors": {REVIEW: {"routing": 2}}},
+        "reviewers": [
+            {"model": model, "provider": "fixture", "base_url": "https://fixture.invalid",
+             "self_hosted": model == "expensive", "capabilities": {"routing": level}}
+            for model, level in [("weak", 1), ("cheap", 2), ("expensive", 3)]
+        ],
+    }))
+    journal = []
+
+    async def call(_, path, *, body):
+        if path == "model-rates":
+            assert "weak" not in body["models"]
+            return {"models": {name: {"input_per_million": price, "output_per_million": price}
+                               for name, price in [("cheap", 1), ("expensive", 2)]}}
+        if path.startswith("decision-tasks/"):
+            return {"billing": "hourly", "allowed_models": ["expensive", "route"]}
+        journal.append(body)
+        if body["action"] == "prepare":
+            if any(item["action"] == "finish" for item in journal):
+                return {"stage": "complete", "status": "suggested"}
+            return {"stage": "prepared"}
+        return {"accepted": True}
+
+    verdict = decision_policy.Verdict(action="allow", permitted_models={"route", "cheap", "expensive"},
+                                      avoid_providers=set(), locality={"require_local": False})
+    completion = AsyncMock(return_value=('{"model_id":"route"}', 12, 4))
+    monkeypatch.setattr(runtime.plane, "call", call)
+    monkeypatch.setattr(decision_policy, "read", AsyncMock(return_value=verdict))
+    monkeypatch.setattr(review_llm, "structured_completion", completion)
+    return journal, verdict, completion
+
+
+@pytest.mark.parametrize("linked", [True, False])
+def test_suggest_once(operation, services, linked):
+    client, _, body = operation
+    journal, _, completion = services
+    if linked:
+        body["subject"]["task_id"] = str(uuid.uuid4())
+    assert client.post(PATH, json=body).json()["result"] == {"model_id": "route"}
+    replay = client.post(PATH, json=body).json()
+    assert replay["replayed"] and "result" not in replay
+    completion.assert_awaited_once()
+    assert journal[1]["model"] == ("expensive" if linked else "cheap")
+    assert journal[2]["hourly_internal"] is linked
+    assert journal[2]["outcome"] == "complete"
+    assert journal[3]["usage"] == {"input_tokens": 12, "output_tokens": 4}
+    assert all("result" not in item and "input" not in item for item in journal)
+
+
+@pytest.mark.parametrize("status", ["deny", "hold", "no_model"])
+def test_no_call(operation, services, status):
+    client, _, body = operation
+    _, verdict, completion = services
+    if status == "no_model":
+        verdict.permitted_models = {"route"}
+    else:
+        verdict.action = status
+    assert client.post(PATH, json=body).json()["status"] == status
+    completion.assert_not_awaited()
+
+
+@pytest.mark.parametrize("status", ["timeout", "invalid_output", "refused"])
+def test_failed_attempt(operation, services, status):
+    client, _, body = operation
+    body["subject"]["task_id"] = str(uuid.uuid4())
+    journal, _, completion = services
+    if status == "invalid_output":
+        completion.return_value = ('{"model_id":"outside"}', 5, 2)
+    else:
+        completion.side_effect = TimeoutError() if status == "timeout" else review_llm.ProviderRefusalError("no")
+    assert client.post(PATH, json=body).json()["status"] == status
+    assert journal[2]["platform_only"]
+    completion.assert_awaited_once()
