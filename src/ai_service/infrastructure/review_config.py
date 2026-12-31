@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from fastapi import HTTPException
@@ -20,6 +20,19 @@ class ReviewerEndpoint:
     local_only: bool
     max_output_tokens: int
     attempt_timeout_seconds: float
+    self_hosted: bool = False
+    latency_ms: int = 0
+    capabilities: dict[str, int] = field(default_factory=dict)
+    data_handling: dict[str, Any] = field(default_factory=dict)
+    trust_labels: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ReviewRegistry:
+    aiuditor_capability_floor: dict[str, int]
+    decision_capability_floors: dict[str, dict[str, int]]
+    estimated_input_tokens: int
+    estimated_output_tokens: int
 
 
 @dataclass(frozen=True)
@@ -29,6 +42,7 @@ class ReviewPolicy:
     reviewers: tuple[ReviewerEndpoint, ...]
     system_prompt: str
     prompts_by_version: dict[str, str]
+    registry: ReviewRegistry | None = None
 
 
 def _load_json_env(name: str) -> dict[str, Any]:
@@ -47,6 +61,46 @@ def _load_json_env(name: str) -> dict[str, Any]:
 def _api_key(spec: dict[str, Any]) -> str:
     env_name = spec.get("api_key_env") or "AI_UPSTREAM_API_KEY"
     return os.getenv(str(env_name), "")
+
+
+def _capability_map(raw: Any) -> dict[str, int]:
+    if not isinstance(raw, dict):
+        return {}
+    parsed: dict[str, int] = {}
+    for key, value in raw.items():
+        try:
+            parsed[str(key)] = int(value)
+        except (TypeError, ValueError):
+            continue
+    return parsed
+
+
+def _data_handling_map(raw: Any) -> dict[str, Any]:
+    return dict(raw) if isinstance(raw, dict) else {}
+
+
+def _load_registry(data: dict[str, Any]) -> ReviewRegistry | None:
+    block = data.get("registry")
+    if not isinstance(block, dict):
+        return None
+    decision_floors: dict[str, dict[str, int]] = {}
+    raw_decision = block.get("decision_capability_floors") or {}
+    if isinstance(raw_decision, dict):
+        for class_name, floor in raw_decision.items():
+            parsed = _capability_map(floor)
+            if parsed:
+                decision_floors[str(class_name)] = parsed
+    floor = _capability_map(block.get("aiuditor_capability_floor"))
+    estimated_input = int(block.get("estimated_input_tokens") or 2200)
+    estimated_output = int(block.get("estimated_output_tokens") or 150)
+    if estimated_input < 0 or estimated_output < 0:
+        raise HTTPException(503, "Invalid AI_REVIEW_POLICY_JSON")
+    return ReviewRegistry(
+        aiuditor_capability_floor=floor,
+        decision_capability_floors=decision_floors,
+        estimated_input_tokens=estimated_input,
+        estimated_output_tokens=estimated_output,
+    )
 
 
 def load_review_policy() -> ReviewPolicy:
@@ -75,6 +129,8 @@ def load_review_policy() -> ReviewPolicy:
         base_url = str(entry.get("base_url") or os.getenv("AI_UPSTREAM_BASE_URL", "")).strip()
         if not base_url:
             continue
+        trust_raw = entry.get("trust_labels") or []
+        trust_labels = tuple(str(label) for label in trust_raw if str(label)) if isinstance(trust_raw, list) else ()
         reviewers.append(
             ReviewerEndpoint(
                 model=model,
@@ -85,6 +141,11 @@ def load_review_policy() -> ReviewPolicy:
                 local_only=entry.get("local_only", False) is True,
                 max_output_tokens=int(entry.get("max_output_tokens") or 150),
                 attempt_timeout_seconds=float(entry.get("attempt_timeout_seconds") or 30),
+                self_hosted=entry.get("self_hosted", False) is True,
+                latency_ms=max(0, int(entry.get("latency_ms") or 0)),
+                capabilities=_capability_map(entry.get("capabilities")),
+                data_handling=_data_handling_map(entry.get("data_handling")),
+                trust_labels=trust_labels,
             )
         )
     return ReviewPolicy(
@@ -93,6 +154,7 @@ def load_review_policy() -> ReviewPolicy:
         reviewers=tuple(reviewers),
         system_prompt=default_prompt,
         prompts_by_version=prompts_by_version,
+        registry=_load_registry(data),
     )
 
 
@@ -109,7 +171,10 @@ def select_reviewer(policy: ReviewPolicy, *, local_only: bool) -> ReviewerEndpoi
     for reviewer in policy.reviewers:
         if not reviewer.moderation_permitted:
             continue
-        if local_only and not reviewer.local_only:
+        if local_only:
+            if not reviewer.local_only:
+                continue
+        elif reviewer.local_only:
             continue
         return reviewer
     return None

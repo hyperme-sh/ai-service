@@ -9,11 +9,19 @@ from typing import Any
 from fastapi import HTTPException
 
 from ai_service import plane
+from ai_service.infrastructure.review_selection import (
+    ModelRateQuote,
+    is_config_rate_error,
+    unrated_model_from_detail,
+)
+
+
 class ReviewPlaneError(Exception):
-    def __init__(self, code: str, *, status_code: int = 409) -> None:
+    def __init__(self, code: str, *, status_code: int = 409, detail: str | None = None) -> None:
         super().__init__(code)
         self.code = code
         self.status_code = status_code
+        self.detail = detail
 
 
 async def command(tenant_id: uuid.UUID, request_id: uuid.UUID, **body: Any) -> dict[str, Any]:
@@ -62,16 +70,60 @@ async def begin_attempt(
     request_id: uuid.UUID,
     attempt: int,
     platform_only: bool,
+    model: str | None = None,
 ) -> None:
-    row = await command(
-        tenant_id,
-        request_id,
-        action="begin_attempt",
-        attempt=attempt,
-        platform_only=platform_only,
-    )
+    body: dict[str, Any] = {
+        "action": "begin_attempt",
+        "attempt": attempt,
+        "platform_only": platform_only,
+    }
+    if model is not None:
+        body["model"] = model
+    try:
+        row = await plane.call(tenant_id, f"review-requests/{request_id}", body=body)
+    except HTTPException as exc:
+        detail = exc.detail if isinstance(exc.detail, str) else ""
+        if exc.status_code == 503:
+            raise ReviewPlaneError("unavailable", status_code=503, detail=detail or None) from exc
+        if detail == "attempt_conflict":
+            raise ReviewPlaneError("attempt_conflict") from exc
+        raise
     if row.get("accepted") is not True:
         raise ReviewPlaneError("attempt_conflict")
+
+
+async def lookup_model_rates(
+    tenant_id: uuid.UUID,
+    model_ids: list[str],
+) -> dict[str, ModelRateQuote]:
+    if not model_ids:
+        return {}
+    pending = list(dict.fromkeys(model_ids))
+    tagged_rates: dict[str, ModelRateQuote] = {}
+    while pending:
+        try:
+            reply = await plane.call(tenant_id, "model-rates", body={"models": pending})
+        except HTTPException as exc:
+            if exc.status_code != 503:
+                raise
+            detail = exc.detail if isinstance(exc.detail, str) else ""
+            unrated = unrated_model_from_detail(detail)
+            if unrated is not None and unrated in pending:
+                pending.remove(unrated)
+                if not pending:
+                    return tagged_rates
+                continue
+            if is_config_rate_error(detail):
+                raise ReviewPlaneError("unavailable", status_code=503, detail=detail or None) from exc
+            raise ReviewPlaneError("unavailable", status_code=503, detail=detail or None) from exc
+        models = reply.get("models") or {}
+        if not isinstance(models, dict):
+            raise ReviewPlaneError("unavailable", status_code=503)
+        for model_id, row in models.items():
+            if isinstance(row, dict):
+                tagged_rates[str(model_id)] = ModelRateQuote.from_plane(row)
+        break
+    return tagged_rates
 
 
 async def measured_attempt(

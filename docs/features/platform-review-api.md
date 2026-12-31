@@ -39,6 +39,26 @@ HTTP `409` when the same `request_id` is reused with different `input`, or when 
 
 Set `AI_REVIEW_POLICY_JSON` with versioned reviewer entries (`model`, `provider`, `base_url`, `moderation_permitted`, `local_only`, timeouts) and optional prompt map. Third-party reviewers must have terms that permit content moderation.
 
+Cross-service registry design: [hyperme-sh/docs `design/ai-service.md`](https://github.com/hyperme-sh/docs/blob/main/design/ai-service.md) (model registry, capability floors, and selection).
+
+### Model registry (HM-046)
+
+When the policy includes a top-level `registry` object, ai-service selects among qualifying reviewers by estimated cost instead of configuration order. Rates always come from Plane `AI_REVIEW_MODEL_COSTS_JSON` through `POST /api/v1/hypermesh/internal/ai/{tenant}/model-rates` ([Plane AI review journal](https://github.com/hyperme-sh/plane/blob/main/docs/features/ai-review-journal.md)). Entries do not embed prices.
+
+| `registry` field | Meaning |
+| --- | --- |
+| `aiuditor_capability_floor` | Minimum capability levels for `aiuditor.review` and `aiuditor.internal_evaluation` |
+| `decision_capability_floors` | Per `decision.*` class floors (used when those classes ship) |
+| `estimated_input_tokens` / `estimated_output_tokens` | Token assumptions for ranking only (default 2200 / 150) |
+
+Each reviewer may include registry metadata: `capabilities` (map of level per dimension), `self_hosted` (Hypermesh-operated hardware), `latency_ms` (tie-breaker), optional `data_handling` constraints, and `trust_labels` (listed only; not used in selection). Policies without `registry` keep first-match selection for backward compatibility.
+
+Selection filters on moderation permission, `subject.local_only`, capability floors, and data handling; drops models Plane cannot rate; prefers qualifying self-hosted models; then picks the lowest estimated attempt cost (including `complete_flat_usd`); ties favor self-hosted, then lower `latency_ms`. Missing rates for every qualifying candidate returns `deterministic_only` / `no_qualifying_reviewer` without calling a model.
+
+`begin_attempt` includes the selected `model` so Plane verifies that rate before any upstream call. Plane `503` responses name the model and `AI_REVIEW_MODEL_COSTS_JSON` when configuration or rates are missing.
+
+Both funding controls apply: `funding.enabled` in `AI_REVIEW_POLICY_JSON` and Plane `AI_REVIEW_FUNDING_ENABLED`. When customer review funding is disabled, ai-service finishes a rules-only session without requiring rates.
+
 ## Retry and cost
 
 - Provider **refusal** (HTTP error, `message.refusal`, or `finish_reason: content_filter`): `refused`, no retry.
@@ -66,7 +86,8 @@ Set `AI_REVIEW_POLICY_JSON` with versioned reviewer entries (`model`, `provider`
 | --- | --- | --- |
 | `read` | — | Session row: `stage`, `input_fingerprint`, `attempts_started`, and when `stage=complete` the final `status`, `reason`, `attempts`, `model_used`, `usage` (no `result`). `404` / `not_found` if absent |
 | `prepare` | `input_fingerprint`, `review_class`, `subject` | `stage: prepared`, or `input_conflict` if fingerprint differs |
-| `begin_attempt` | `attempt` (1 or 2), `platform_only` (billing hint: true for `aiuditor.internal_evaluation`) | `{accepted: true}` or `attempt_conflict` |
+| `begin_attempt` | `attempt` (1 or 2), `platform_only` (billing hint: true for `aiuditor.internal_evaluation`), optional `model` (selected reviewer; Plane verifies that model's rate) | `{accepted: true}`, `attempt_conflict`, or `503` when rates are missing |
+| `model-rates` (separate route) | `models` (1–64 ids) | Per-model `input_per_million`, `output_per_million`, `complete_flat_usd`, `via_default` for registry selection |
 | `measured` | `attempt`, `outcome`, `model`, `provider`, `input_tokens`, `output_tokens`, `platform_only` | `{cost_usd, platform_only}` — Plane computes `cost_usd` from tokens and class |
 | `finish` | `status`, `reason`, `attempts`, `model_used`, `usage` | Complete session row (metadata only, never findings) |
 

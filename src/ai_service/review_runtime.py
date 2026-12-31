@@ -17,11 +17,13 @@ from ai_service.domain.review_dtos import (
     ReviewUsage,
 )
 from ai_service.infrastructure.review_config import (
+    ReviewPolicy,
     ReviewerEndpoint,
     load_review_policy,
     resolve_system_prompt,
     select_reviewer,
 )
+from ai_service.infrastructure.review_selection import qualify_reviewers, select_cheapest_reviewer
 from ai_service.infrastructure.review_llm import (
     ProviderRefusalError,
     ReviewOutputError,
@@ -123,15 +125,47 @@ async def _execute_review_locked(
     if session.get("stage") == "complete":
         return _response_from_plane_metadata(session, body.request_id, result=None)
 
-    reviewer = select_reviewer(policy, local_only=body.subject.local_only)
+    if not policy.funding_enabled and body.review_class == "aiuditor.review":
+        return await _finish_deterministic(tenant_id, body, reason="review_funding_exhausted")
+
+    try:
+        reviewer = await _select_reviewer(
+            policy,
+            tenant_id=tenant_id,
+            review_class=body.review_class,
+            local_only=body.subject.local_only,
+        )
+    except review_plane.ReviewPlaneError as exc:
+        if exc.status_code == 503:
+            raise HTTPException(503, exc.detail or "Plane model rates unavailable") from exc
+        raise
+
     if reviewer is None:
         reason = "no_qualifying_model" if body.subject.local_only else "no_qualifying_reviewer"
         return await _finish_deterministic(tenant_id, body, reason=reason)
 
-    if not policy.funding_enabled and body.review_class == "aiuditor.review":
-        return await _finish_deterministic(tenant_id, body, reason="review_funding_exhausted")
-
     return await _run_attempts(tenant_id, body, reviewer)
+
+
+async def _select_reviewer(
+    policy: ReviewPolicy,
+    *,
+    tenant_id: uuid.UUID,
+    review_class: str,
+    local_only: bool,
+) -> ReviewerEndpoint | None:
+    if policy.registry is None:
+        return select_reviewer(policy, local_only=local_only)
+
+    qualified = qualify_reviewers(policy, local_only=local_only, review_class=review_class)
+    if not qualified:
+        return None
+
+    rates = await review_plane.lookup_model_rates(tenant_id, [reviewer.model for reviewer in qualified])
+    rated = [reviewer for reviewer in qualified if reviewer.model in rates]
+    if not rated:
+        return None
+    return select_cheapest_reviewer(rated, rates, policy)
 
 
 async def _finish_deterministic(
@@ -241,10 +275,13 @@ async def _run_attempts(
                 request_id=body.request_id,
                 attempt=attempt,
                 platform_only=_begin_platform_only(body.review_class),
+                model=reviewer.model,
             )
         except review_plane.ReviewPlaneError as exc:
             if exc.code == "attempt_conflict":
                 raise HTTPException(409, "Review request is already in progress") from exc
+            if exc.status_code == 503:
+                raise HTTPException(503, exc.detail or "Plane model rates unavailable") from exc
             raise
 
         try:
