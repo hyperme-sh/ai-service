@@ -145,3 +145,19 @@ def test_task_billing(operation, services, billing):
     assert journal[0]["subject"]["user_id"] == user
     assert not journal[2]["platform_only"] and not journal[2]["hourly_internal"]
     assert journal[2]["customer_key"] == (billing == "customer_key")
+
+
+@pytest.mark.parametrize("ack", [{"accepted": False}, {}, {"accepted": 1}])
+def test_admission_required(operation, services, monkeypatch, ack):
+    client, _, body = operation
+    journal, _, completion = services
+    original = runtime.plane.call
+
+    async def decline(tenant, path, *, body):
+        reply = await original(tenant, path, body=body)
+        return ack if body.get("action") == "begin_attempt" else reply
+
+    monkeypatch.setattr(runtime.plane, "call", decline)
+    assert client.post(PATH, json=body).json()["status"] == "unavailable"
+    assert [item["action"] for item in journal] == ["prepare", "begin_attempt"]
+    completion.assert_not_awaited()
