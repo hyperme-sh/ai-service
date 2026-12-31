@@ -17,11 +17,13 @@ from ai_service.domain.review_dtos import (
     ReviewUsage,
 )
 from ai_service.infrastructure.review_config import (
+    ReviewPolicy,
     ReviewerEndpoint,
     load_review_policy,
     resolve_system_prompt,
     select_reviewer,
 )
+from ai_service.infrastructure.review_selection import qualify_reviewers, select_cheapest_reviewer
 from ai_service.infrastructure.review_llm import (
     ProviderRefusalError,
     ReviewOutputError,
@@ -95,15 +97,136 @@ async def _execute_review_locked(
     fingerprint: str,
 ) -> ReviewResponse:
     existing = await review_plane.read(tenant_id, body.request_id)
+    prepared_session: dict | None = None
     if existing is not None:
         _assert_fingerprint(existing, fingerprint)
         if existing.get("stage") == "complete":
             # Plane holds status and metering only; AIuditor stores findings (#18, plane#218).
             return _response_from_plane_metadata(existing, body.request_id, result=None)
-        if existing.get("stage") in ("running", "prepared"):
+        if existing.get("stage") == "running":
             raise HTTPException(409, "Review request is already in progress")
+        if existing.get("stage") == "prepared":
+            if int(existing.get("attempts_started") or 0) > 0:
+                raise HTTPException(409, "Review request is already in progress")
+            prepared_session = existing
 
     policy = load_review_policy()
+
+    if not policy.funding_enabled and body.review_class == "aiuditor.review":
+        if await _prepare_session(
+            tenant_id,
+            body,
+            fingerprint,
+            existing_prepared=prepared_session,
+        ) is None:
+            return await _finish_deterministic(tenant_id, body, reason="review_funding_exhausted")
+        return await _finish_deterministic(tenant_id, body, reason="review_funding_exhausted")
+
+    customer_review = body.review_class == "aiuditor.review"
+    registry_customer_review = policy.registry is not None and customer_review
+    if customer_review and prepared_session is not None and not registry_customer_review:
+        plane_prepared = await _prepare_session(
+            tenant_id,
+            body,
+            fingerprint,
+            existing_prepared=prepared_session,
+            require_plane_call=True,
+        )
+        if plane_prepared is None:
+            return await _finish_deterministic(tenant_id, body, reason="review_funding_exhausted")
+        if plane_prepared.get("stage") == "complete":
+            return _response_from_plane_metadata(plane_prepared, body.request_id, result=None)
+        prepared_session = plane_prepared
+    if registry_customer_review:
+        plane_prepared = await _prepare_session(
+            tenant_id,
+            body,
+            fingerprint,
+            existing_prepared=prepared_session,
+            require_plane_call=True,
+        )
+        if plane_prepared is None:
+            return await _finish_deterministic(tenant_id, body, reason="review_funding_exhausted")
+        if plane_prepared.get("stage") == "complete":
+            return _response_from_plane_metadata(plane_prepared, body.request_id, result=None)
+        prepared_session = plane_prepared
+
+    try:
+        reviewer = await _select_reviewer(
+            policy,
+            tenant_id=tenant_id,
+            review_class=body.review_class,
+            local_only=body.subject.local_only,
+        )
+    except review_plane.ReviewPlaneError as exc:
+        if exc.status_code == 503:
+            raise HTTPException(503, exc.detail or "Plane model rates unavailable") from exc
+        raise
+
+    if reviewer is None:
+        if not registry_customer_review:
+            prepared = await _prepare_session(
+                tenant_id,
+                body,
+                fingerprint,
+                existing_prepared=prepared_session,
+            )
+            if prepared is None:
+                return await _finish_deterministic(tenant_id, body, reason="review_funding_exhausted")
+        reason = "no_qualifying_model" if body.subject.local_only else "no_qualifying_reviewer"
+        return await _finish_deterministic(tenant_id, body, reason=reason)
+
+    if registry_customer_review and prepared_session is not None:
+        session = prepared_session
+    else:
+        prepared = await _prepare_session(
+            tenant_id,
+            body,
+            fingerprint,
+            existing_prepared=prepared_session,
+        )
+        if prepared is None:
+            return await _finish_deterministic(tenant_id, body, reason="review_funding_exhausted")
+        session = prepared
+    if session.get("stage") == "complete":
+        return _response_from_plane_metadata(session, body.request_id, result=None)
+
+    return await _run_attempts(tenant_id, body, reviewer)
+
+
+async def _prepare_session(
+    tenant_id: uuid.UUID,
+    body: ReviewRequest,
+    fingerprint: str,
+    *,
+    existing_prepared: dict | None,
+    require_plane_call: bool = False,
+) -> dict | None:
+    try:
+        return await _ensure_prepared(
+            tenant_id,
+            body,
+            fingerprint,
+            existing_prepared=existing_prepared,
+            require_plane_call=require_plane_call,
+        )
+    except review_plane.ReviewPlaneError as exc:
+        if exc.code == "review_funding_exhausted":
+            return None
+        raise
+
+
+async def _ensure_prepared(
+    tenant_id: uuid.UUID,
+    body: ReviewRequest,
+    fingerprint: str,
+    *,
+    existing_prepared: dict | None,
+    require_plane_call: bool = False,
+) -> dict:
+    if existing_prepared is not None and not require_plane_call:
+        _assert_fingerprint(existing_prepared, fingerprint)
+        return existing_prepared
     try:
         session = await review_plane.prepare(
             tenant_id=tenant_id,
@@ -117,21 +240,32 @@ async def _execute_review_locked(
             raise HTTPException(409, "Request ID reused with different input") from exc
         if exc.code == "attempt_conflict":
             raise HTTPException(409, "Review request is already in progress") from exc
-        return await _finish_deterministic(tenant_id, body, reason="review_funding_exhausted")
-
+        if exc.code == "review_funding_exhausted":
+            raise
+        raise
     _assert_fingerprint(session, fingerprint)
-    if session.get("stage") == "complete":
-        return _response_from_plane_metadata(session, body.request_id, result=None)
+    return session
 
-    reviewer = select_reviewer(policy, local_only=body.subject.local_only)
-    if reviewer is None:
-        reason = "no_qualifying_model" if body.subject.local_only else "no_qualifying_reviewer"
-        return await _finish_deterministic(tenant_id, body, reason=reason)
 
-    if not policy.funding_enabled and body.review_class == "aiuditor.review":
-        return await _finish_deterministic(tenant_id, body, reason="review_funding_exhausted")
+async def _select_reviewer(
+    policy: ReviewPolicy,
+    *,
+    tenant_id: uuid.UUID,
+    review_class: str,
+    local_only: bool,
+) -> ReviewerEndpoint | None:
+    if policy.registry is None:
+        return select_reviewer(policy, local_only=local_only)
 
-    return await _run_attempts(tenant_id, body, reviewer)
+    qualified = qualify_reviewers(policy, local_only=local_only, review_class=review_class)
+    if not qualified:
+        return None
+
+    rates = await review_plane.lookup_model_rates(tenant_id, [reviewer.model for reviewer in qualified])
+    rated = [reviewer for reviewer in qualified if reviewer.model in rates]
+    if not rated:
+        return None
+    return select_cheapest_reviewer(rated, rates, policy)
 
 
 async def _finish_deterministic(
@@ -241,10 +375,27 @@ async def _run_attempts(
                 request_id=body.request_id,
                 attempt=attempt,
                 platform_only=_begin_platform_only(body.review_class),
+                model=reviewer.model,
             )
         except review_plane.ReviewPlaneError as exc:
             if exc.code == "attempt_conflict":
                 raise HTTPException(409, "Review request is already in progress") from exc
+            if exc.status_code == 503:
+                if attempt > 1:
+                    reason = exc.detail or "unavailable"
+                    row = await review_plane.finish(
+                        tenant_id=tenant_id,
+                        request_id=body.request_id,
+                        status="unavailable",
+                        reason=reason,
+                        attempts=attempt - 1,
+                        model_used=reviewer.model,
+                        input_tokens=total_input,
+                        output_tokens=total_output,
+                        cost_usd=metered_cost if body.review_class == "aiuditor.review" else Decimal(0),
+                    )
+                    return _response_from_plane_metadata(row, body.request_id, result=None)
+                raise HTTPException(503, exc.detail or "Plane model rates unavailable") from exc
             raise
 
         try:

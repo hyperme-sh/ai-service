@@ -24,7 +24,9 @@ async def call(tenant, path, *, body=None, params=None, method=None, purchase=Fa
             detail = response.json().get("detail")
             if isinstance(detail, str) and ERROR_STATUS.get(detail) == response.status_code:
                 raise AccountingError(detail)
-        if response.is_error and path.startswith("review-requests/"):
+        if response.is_error and (
+            path.startswith("review-requests/") or path == "model-rates"
+        ):
             try:
                 detail = response.json().get("detail")
             except ValueError:
