@@ -604,8 +604,10 @@ def test_second_begin_attempt_503_finishes_unavailable(monkeypatch, review_app, 
         )
     data = response.json()
     assert data["status"] == "unavailable"
+    assert data["attempts"] == 1
     assert data["usage"]["input_tokens"] == 12
     assert data["usage"]["output_tokens"] == 3
+    assert state["finish_payloads"][-1]["attempts"] == 1
     assert replay.status_code == 200
     assert replay.json()["status"] == "unavailable"
     assert state["stage"] == "complete"

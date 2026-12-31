@@ -376,7 +376,7 @@ async def _run_attempts(
                         request_id=body.request_id,
                         status="unavailable",
                         reason=reason,
-                        attempts=attempt,
+                        attempts=attempt - 1,
                         model_used=reviewer.model,
                         input_tokens=total_input,
                         output_tokens=total_output,
