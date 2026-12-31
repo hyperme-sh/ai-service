@@ -169,3 +169,19 @@ def test_pricing_advice(operation, services, monkeypatch, output, expected):
     assert journal[2]["caller"] == "pricing" and journal[2]["platform_only"]
     assert "result" not in client.post(PATH, json=body).json()
     completion.assert_awaited_once()
+
+
+@pytest.mark.parametrize("ack", [{"accepted": False}, {}, {"accepted": 1}])
+def test_admission_required(operation, services, monkeypatch, ack):
+    client, _, body = operation
+    journal, _, completion = services
+    original = runtime.plane.call
+
+    async def decline(tenant, path, *, body):
+        reply = await original(tenant, path, body=body)
+        return ack if body.get("action") == "begin_attempt" else reply
+
+    monkeypatch.setattr(runtime.plane, "call", decline)
+    assert client.post(PATH, json=body).json()["status"] == "unavailable"
+    assert [item["action"] for item in journal] == ["prepare", "begin_attempt"]
+    completion.assert_not_awaited()
