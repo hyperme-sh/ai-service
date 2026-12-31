@@ -46,3 +46,13 @@ The service checks the service-purpose deterministic verdict and class floor.
 A suggestion contains only a direction of increase, hold or decrease. The
 caller retains it separately from deterministic quotes and published prices.
 Deployment requires Plane support for the class and a separate Pricing identity.
+
+## Model selection
+
+Conductor can request decision.model_selection with the route input above.
+The task context identifies capable execution models and an optional pinned
+selector. A single permitted capable candidate requires zero model calls.
+For multiple candidates the pinned selector may fall below the operator
+capability floor but still needs permission, locality and a rate. Invalid
+pinned output returns deterministic_fallback. Conductor owns the final
+capability, budget and AIuditor checks. Activation depends on Plane support.

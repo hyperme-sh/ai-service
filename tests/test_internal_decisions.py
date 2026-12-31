@@ -47,7 +47,7 @@ def test_caller(operation, identity):
 
 def test_scope(operation):
     client, _, body = operation
-    for name in ("model_selection", "pricing_advice", "placement_advice"):
+    for name in ("pricing_advice", "placement_advice"):
         assert client.post(PATH, json=dict(body, decision_class="decision." + name)).status_code == 403
     for key in ("payer", "verdict", "allowed_models"):
         assert client.post(PATH, json={**body, key: "untrusted"}).status_code == 422
@@ -169,3 +169,37 @@ def test_pricing_advice(operation, services, monkeypatch, output, expected):
     assert journal[2]["caller"] == "pricing" and journal[2]["platform_only"]
     assert "result" not in client.post(PATH, json=body).json()
     completion.assert_awaited_once()
+
+
+@pytest.mark.parametrize("case", ["single", "pin", "denied", "ineligible", "selection"])
+def test_model_selection(operation, services, monkeypatch, case):
+    import os
+
+    client, _, body = operation
+    journal, verdict, completion = services
+    name = "decision.model_selection"
+    policy = json.loads(os.environ["AI_REVIEW_POLICY_JSON"])
+    policy["registry"]["decision_capability_floors"][name] = {"routing": 4 if case == "pin" else 2}
+    monkeypatch.setenv("AI_REVIEW_POLICY_JSON", json.dumps(policy))
+    body["decision_class"] = name
+    body["subject"]["task_id"] = str(uuid.uuid4())
+    body["input"]["candidates"].append(dict(body["input"]["candidates"][0], model_id="other"))
+    verdict.permitted_models.add("other")
+    completion.task["allowed_models"].append("other")
+    if case == "single":
+        completion.task["capable_models"] = ["route"]
+    if case == "denied":
+        verdict.action = "deny"
+    if case == "ineligible":
+        completion.task["capable_models"] = []
+    if case == "pin":
+        completion.task["performance_pin"] = "expensive"
+        completion.return_value = ("{}", 10, 1)
+    response = client.post(PATH, json=body).json()
+    expected = {"denied": "deny", "pin": "deterministic_fallback", "ineligible": "no_model"}
+    assert response["status"] == expected.get(case, "suggested")
+    if case in ("single", "selection"):
+        assert response["result"] == {"model_id": "route"}
+    assert journal[-1]["attempts"] == int(case in ("selection", "pin"))
+    assert "result" not in client.post(PATH, json=body).json()
+    assert completion.await_count == int(case in ("selection", "pin"))
