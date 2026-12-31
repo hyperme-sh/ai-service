@@ -369,6 +369,20 @@ async def _run_attempts(
             if exc.code == "attempt_conflict":
                 raise HTTPException(409, "Review request is already in progress") from exc
             if exc.status_code == 503:
+                if total_input > 0 or total_output > 0 or metered_cost > 0:
+                    reason = exc.detail or "unavailable"
+                    row = await review_plane.finish(
+                        tenant_id=tenant_id,
+                        request_id=body.request_id,
+                        status="unavailable",
+                        reason=reason,
+                        attempts=attempt,
+                        model_used=reviewer.model,
+                        input_tokens=total_input,
+                        output_tokens=total_output,
+                        cost_usd=metered_cost if body.review_class == "aiuditor.review" else Decimal(0),
+                    )
+                    return _response_from_plane_metadata(row, body.request_id, result=None)
                 raise HTTPException(503, exc.detail or "Plane model rates unavailable") from exc
             raise
 
