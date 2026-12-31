@@ -122,6 +122,21 @@ async def _execute_review_locked(
             return await _finish_deterministic(tenant_id, body, reason="review_funding_exhausted")
         return await _finish_deterministic(tenant_id, body, reason="review_funding_exhausted")
 
+    if (
+        policy.registry is not None
+        and body.review_class == "aiuditor.review"
+        and prepared_session is None
+    ):
+        plane_prepared = await _prepare_session(
+            tenant_id,
+            body,
+            fingerprint,
+            existing_prepared=None,
+        )
+        if plane_prepared is None:
+            return await _finish_deterministic(tenant_id, body, reason="review_funding_exhausted")
+        prepared_session = plane_prepared
+
     try:
         reviewer = await _select_reviewer(
             policy,

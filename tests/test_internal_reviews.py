@@ -569,6 +569,30 @@ def test_registry_selects_cheaper_model(monkeypatch, review_app, plane_review_ro
     assert state["finish_payloads"][-1]["model_used"] == "review-model"
 
 
+def test_plane_funding_exhausted_before_rate_lookup_rules_only(monkeypatch, review_app, plane_review_route):
+    tenant, _state = plane_review_route
+    monkeypatch.setenv("AI_REVIEW_POLICY_JSON", _registry_policy())
+    rates = AsyncMock(side_effect=AssertionError("model rates must not run when Plane funding is exhausted"))
+
+    async def _prepare(*_a, **_k):
+        raise review_plane.ReviewPlaneError("review_funding_exhausted")
+
+    monkeypatch.setattr(review_plane, "lookup_model_rates", rates)
+    monkeypatch.setattr(review_plane, "prepare", _prepare)
+    body = _review_body(tenant_id=tenant)
+    with TestClient(review_app) as client:
+        response = client.post(
+            "/internal/v1/reviews",
+            json=body,
+            headers={"Authorization": "Bearer x", "X-Tenant-ID": body["subject"]["tenant_id"]},
+        )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["status"] == "deterministic_only"
+    assert data["reason"] == "review_funding_exhausted"
+    rates.assert_not_awaited()
+
+
 def test_registry_rate_lookup_503_then_retry_completes(monkeypatch, review_app, plane_review_route, respx_mock):
     tenant, state = plane_review_route
     monkeypatch.setenv("AI_REVIEW_POLICY_JSON", _registry_policy())
@@ -608,7 +632,8 @@ def test_registry_rate_lookup_503_then_retry_completes(monkeypatch, review_app, 
             headers={"Authorization": "Bearer x", "X-Tenant-ID": body["subject"]["tenant_id"]},
         )
         assert first.status_code == 503
-        assert state.get("stage") is None
+        assert state.get("stage") == "prepared"
+        assert state.get("attempts") == 0
         second = client.post(
             "/internal/v1/reviews",
             json=body,
