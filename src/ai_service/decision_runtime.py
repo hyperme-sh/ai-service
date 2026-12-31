@@ -156,7 +156,9 @@ async def execute(body: Decision, *, caller: str) -> Response:
     if model is not None and remaining(body) <= 0:
         model, status = None, "timeout"
     if model is not None:
-        await journal("begin_attempt", attempt=1, model=model.model, **context.metering())
+        admission = await journal("begin_attempt", attempt=1, model=model.model, **context.metering())
+        if admission.get("accepted") is not True:
+            return Response(request_id=body.request_id, status="unavailable")
         status, result, inp, out = await suggest(body, model, routes)
         if status == "invalid_output" and context.performance_pin and body.decision_class == "decision.model_selection":
             status = "deterministic_fallback"
