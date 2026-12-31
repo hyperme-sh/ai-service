@@ -613,6 +613,76 @@ def test_second_begin_attempt_503_finishes_unavailable(monkeypatch, review_app, 
     assert state["stage"] == "complete"
 
 
+def test_second_begin_attempt_503_after_zero_usage_timeout(monkeypatch, review_app, plane_review_route):
+    tenant, state = plane_review_route
+    request_id = uuid.uuid4()
+    real_begin = review_plane.begin_attempt
+
+    async def _begin(**kwargs):
+        if kwargs.get("attempt") == 2:
+            raise review_plane.ReviewPlaneError(
+                "unavailable",
+                status_code=503,
+                detail="AI_REVIEW_MODEL_COSTS_JSON is not configured",
+            )
+        return await real_begin(**kwargs)
+
+    monkeypatch.setattr(review_plane, "begin_attempt", _begin)
+    monkeypatch.setattr(
+        review_runtime,
+        "review_completion",
+        AsyncMock(side_effect=review_llm.ReviewOutputError("timeout")),
+    )
+    deadline = (datetime.now(UTC) + timedelta(seconds=60)).isoformat()
+    body = _review_body(tenant_id=tenant, request_id=request_id, deadline_at=deadline)
+    with TestClient(review_app) as client:
+        response = client.post(
+            "/internal/v1/reviews",
+            json=body,
+            headers={"Authorization": "Bearer x", "X-Tenant-ID": body["subject"]["tenant_id"]},
+        )
+        replay = client.post(
+            "/internal/v1/reviews",
+            json=body,
+            headers={"Authorization": "Bearer x", "X-Tenant-ID": body["subject"]["tenant_id"]},
+        )
+    data = response.json()
+    assert data["status"] == "unavailable"
+    assert data["attempts"] == 1
+    assert data["usage"]["input_tokens"] == 0
+    assert data["usage"]["output_tokens"] == 0
+    assert replay.status_code == 200
+    assert replay.json()["status"] == "unavailable"
+    assert state["stage"] == "complete"
+
+
+def test_legacy_prepared_retry_honors_plane_funding_disable(monkeypatch, review_app, plane_review_route):
+    tenant, state = plane_review_route
+    body = _review_body(tenant_id=tenant)
+    fingerprint = _fingerprint_for_body(body)
+    state["stage"] = "prepared"
+    state["input_fingerprint"] = fingerprint
+    state["attempts"] = 0
+
+    async def _prepare(*_a, **_k):
+        raise review_plane.ReviewPlaneError("review_funding_exhausted")
+
+    mock_completion = AsyncMock()
+    monkeypatch.setattr(review_plane, "prepare", _prepare)
+    monkeypatch.setattr(review_runtime, "review_completion", mock_completion)
+    with TestClient(review_app) as client:
+        response = client.post(
+            "/internal/v1/reviews",
+            json=body,
+            headers={"Authorization": "Bearer x", "X-Tenant-ID": body["subject"]["tenant_id"]},
+        )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["status"] == "deterministic_only"
+    assert data["reason"] == "review_funding_exhausted"
+    mock_completion.assert_not_awaited()
+
+
 def test_prepared_retry_honors_plane_funding_disable(monkeypatch, review_app, plane_review_route, respx_mock):
     tenant, state = plane_review_route
     monkeypatch.setenv("AI_REVIEW_POLICY_JSON", _registry_policy())
