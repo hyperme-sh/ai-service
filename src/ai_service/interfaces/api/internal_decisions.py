@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, Request
 
 from ai_service import decision_runtime
 from ai_service.deps import require_review_tenant_header
-from ai_service.domain.decision_dtos import Decision, Response
+from ai_service.domain.decision_dtos import Decision, PricingInput, Response, RouteInput
 
 router = APIRouter(tags=["Internal decisions"])
 
@@ -19,6 +19,14 @@ async def decide(request: Request, body: Decision, claims: dict = Depends(get_ac
     client = os.getenv("AI_CONDUCTOR_CLIENT_ID", "").strip()
     auditor = os.getenv("AI_INTERNAL_REVIEW_CLIENT_ID", "aiuditor-service").strip()
     identities = {claims[key] for key in ("azp", "client_id") if claims.get(key)}
-    if not client or client == auditor or identities != {client} or body.decision_class != "decision.model_review":
+    pricing = os.getenv("AI_PRICING_CLIENT_ID", "").strip()
+    mapping = {
+        "decision.model_review": (client, "conductor", RouteInput),
+        "decision.pricing_advice": (pricing, "pricing", PricingInput),
+    }
+    target = mapping.get(body.decision_class)
+    if not target or not target[0] or target[0] == auditor or client == pricing or identities != {target[0]}:
         raise ForbiddenException("Decision class unavailable for this caller")
-    return await decision_runtime.execute(body, caller="conductor")
+    if not isinstance(body.input, target[2]):
+        raise ForbiddenException("Decision class unavailable for this caller")
+    return await decision_runtime.execute(body, caller=target[1])

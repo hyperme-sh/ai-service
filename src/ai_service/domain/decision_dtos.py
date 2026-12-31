@@ -41,11 +41,21 @@ class RouteInput(StrictBody):
         return self
 
 
+class PricingInput(StrictBody):
+    pool_id: str = Field(min_length=1, max_length=128)
+    current_cents: int = Field(strict=True, ge=0, le=10**9)
+    utilization_bps: int = Field(strict=True, ge=0, le=10000)
+
+
+class PricingAdvice(StrictBody):
+    direction: Literal["increase", "hold", "decrease"]
+
+
 class Decision(StrictBody):
     request_id: UUID
     decision_class: str = Field(min_length=1, max_length=64)
     subject: Subject
-    input: RouteInput
+    input: RouteInput | PricingInput
     deadline_at: AwareDatetime | None = None
 
 
@@ -57,4 +67,4 @@ class Response(StrictBody):
     request_id: UUID
     status: str = Field(max_length=64)
     replayed: bool = False
-    result: Suggestion | None = None
+    result: Suggestion | PricingAdvice | None = None
