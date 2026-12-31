@@ -66,6 +66,7 @@ def services(monkeypatch):
         ],
     }))
     journal = []
+    task = {"billing": "hourly", "allowed_models": ["expensive", "route"]}
 
     async def call(_, path, *, body):
         if path == "model-rates":
@@ -73,7 +74,7 @@ def services(monkeypatch):
             return {"models": {name: {"input_per_million": price, "output_per_million": price}
                                for name, price in [("cheap", 1), ("expensive", 2)]}}
         if path.startswith("decision-tasks/"):
-            return {"billing": "hourly", "allowed_models": ["expensive", "route"]}
+            return task
         journal.append(body)
         if body["action"] == "prepare":
             if any(item["action"] == "finish" for item in journal):
@@ -87,6 +88,7 @@ def services(monkeypatch):
     monkeypatch.setattr(runtime.plane, "call", call)
     monkeypatch.setattr(decision_policy, "read", AsyncMock(return_value=verdict))
     monkeypatch.setattr(review_llm, "structured_completion", completion)
+    completion.task = task
     return journal, verdict, completion
 
 
@@ -131,3 +133,15 @@ def test_failed_attempt(operation, services, status):
     assert client.post(PATH, json=body).json()["status"] == status
     assert journal[2]["platform_only"]
     completion.assert_awaited_once()
+
+@pytest.mark.parametrize("billing", ["token", "customer_key"])
+def test_task_billing(operation, services, billing):
+    client, _, body = operation
+    journal, _, completion = services
+    body["subject"]["task_id"] = str(uuid.uuid4())
+    user = str(uuid.uuid4())
+    completion.task.update(billing=billing, user_id=user)
+    assert client.post(PATH, json=body).json()["status"] == "suggested"
+    assert journal[0]["subject"]["user_id"] == user
+    assert not journal[2]["platform_only"] and not journal[2]["hourly_internal"]
+    assert journal[2]["customer_key"] == (billing == "customer_key")

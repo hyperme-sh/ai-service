@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 from datetime import UTC, datetime
 from typing import Literal
+from uuid import UUID
 
 import httpx
 from pydantic import BaseModel
@@ -17,6 +18,9 @@ from ai_service.infrastructure.review_selection import qualify_reviewers, select
 class TaskContext(BaseModel):
     billing: Literal["platform", "token", "hourly", "customer_key"]
     allowed_models: set[str] | None
+
+    user_id: UUID | None = None
+    organization_id: UUID | None = None
 
     def metering(self):
         return {
@@ -104,7 +108,12 @@ async def execute(body: Decision, *, caller: str) -> Response:
         )
 
     fingerprint = hashlib.sha256(body.model_dump_json(exclude={"deadline_at"}).encode()).hexdigest()
-    row = await journal("prepare", input_fingerprint=fingerprint, subject=body.subject.model_dump(mode="json"))
+    subject = body.subject.model_dump(mode="json")
+    context = await task_context(body, caller)
+    if context.billing == "token" and not context.user_id:
+        return Response(request_id=body.request_id, status="unavailable")
+    subject.update(context.model_dump(mode="json", include={"user_id", "organization_id"}, exclude_none=True))
+    row = await journal("prepare", input_fingerprint=fingerprint, subject=subject)
     if row["stage"] != "prepared":
         return Response(request_id=body.request_id, status=row.get("status", "running"), replayed=True)
 
@@ -112,7 +121,6 @@ async def execute(body: Decision, *, caller: str) -> Response:
     inp = out = 0
     try:
         async with asyncio.timeout(remaining(body)):
-            context = await task_context(body, caller)
             model, routes, status = await eligible(body, context)
     except (TimeoutError, httpx.TimeoutException):
         status = "timeout"
