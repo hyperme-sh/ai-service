@@ -613,7 +613,10 @@ def test_second_begin_attempt_503_finishes_unavailable(monkeypatch, review_app, 
     assert state["stage"] == "complete"
 
 
-def test_second_begin_attempt_503_after_zero_usage_timeout(monkeypatch, review_app, plane_review_route):
+@pytest.mark.parametrize("first_failure_code", ["timeout", "upstream_500"])
+def test_second_begin_attempt_503_after_zero_usage_first_failure(
+    monkeypatch, review_app, plane_review_route, first_failure_code
+):
     tenant, state = plane_review_route
     request_id = uuid.uuid4()
     real_begin = review_plane.begin_attempt
@@ -631,7 +634,7 @@ def test_second_begin_attempt_503_after_zero_usage_timeout(monkeypatch, review_a
     monkeypatch.setattr(
         review_runtime,
         "review_completion",
-        AsyncMock(side_effect=review_llm.ReviewOutputError("timeout")),
+        AsyncMock(side_effect=review_llm.ReviewOutputError(first_failure_code)),
     )
     deadline = (datetime.now(UTC) + timedelta(seconds=60)).isoformat()
     body = _review_body(tenant_id=tenant, request_id=request_id, deadline_at=deadline)

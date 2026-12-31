@@ -381,7 +381,7 @@ async def _run_attempts(
             if exc.code == "attempt_conflict":
                 raise HTTPException(409, "Review request is already in progress") from exc
             if exc.status_code == 503:
-                if attempt > 1 or total_input > 0 or total_output > 0 or metered_cost > 0:
+                if attempt > 1:
                     reason = exc.detail or "unavailable"
                     row = await review_plane.finish(
                         tenant_id=tenant_id,
