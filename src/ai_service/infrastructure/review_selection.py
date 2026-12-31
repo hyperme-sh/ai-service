@@ -47,7 +47,7 @@ def meets_data_handling(reviewer: ReviewerEndpoint, *, local_only: bool) -> bool
     handling = reviewer.data_handling
     if handling.get("forbids_remote_inference") is True and not reviewer.local_only:
         return False
-    if local_only and handling.get("remote_inference_permitted") is False:
+    if not reviewer.local_only and handling.get("remote_inference_permitted") is False:
         return False
     if local_only and not reviewer.local_only:
         return False

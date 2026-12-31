@@ -16,6 +16,9 @@ from ai_service.infrastructure.review_selection import (
 )
 
 
+_MODEL_RATES_BATCH_SIZE = 64
+
+
 class ReviewPlaneError(Exception):
     def __init__(self, code: str, *, status_code: int = 409, detail: str | None = None) -> None:
         super().__init__(code)
@@ -92,13 +95,11 @@ async def begin_attempt(
         raise ReviewPlaneError("attempt_conflict")
 
 
-async def lookup_model_rates(
+async def _lookup_model_rates_batch(
     tenant_id: uuid.UUID,
     model_ids: list[str],
 ) -> dict[str, ModelRateQuote]:
-    if not model_ids:
-        return {}
-    pending = list(dict.fromkeys(model_ids))
+    pending = list(model_ids)
     tagged_rates: dict[str, ModelRateQuote] = {}
     while pending:
         try:
@@ -124,6 +125,20 @@ async def lookup_model_rates(
                 tagged_rates[str(model_id)] = ModelRateQuote.from_plane(row)
         break
     return tagged_rates
+
+
+async def lookup_model_rates(
+    tenant_id: uuid.UUID,
+    model_ids: list[str],
+) -> dict[str, ModelRateQuote]:
+    if not model_ids:
+        return {}
+    unique = list(dict.fromkeys(model_ids))
+    merged: dict[str, ModelRateQuote] = {}
+    for offset in range(0, len(unique), _MODEL_RATES_BATCH_SIZE):
+        chunk = unique[offset : offset + _MODEL_RATES_BATCH_SIZE]
+        merged.update(await _lookup_model_rates_batch(tenant_id, chunk))
+    return merged
 
 
 async def measured_attempt(

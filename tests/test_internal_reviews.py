@@ -569,6 +569,77 @@ def test_registry_selects_cheaper_model(monkeypatch, review_app, plane_review_ro
     assert state["finish_payloads"][-1]["model_used"] == "review-model"
 
 
+def test_registry_rate_lookup_503_then_retry_completes(monkeypatch, review_app, plane_review_route, respx_mock):
+    tenant, state = plane_review_route
+    monkeypatch.setenv("AI_REVIEW_POLICY_JSON", _registry_policy())
+    request_id = uuid.uuid4()
+    calls = {"rates": 0}
+
+    def rates_handler(request):
+        calls["rates"] += 1
+        if calls["rates"] == 1:
+            return httpx.Response(
+                503,
+                json={"detail": "AI_REVIEW_MODEL_COSTS_JSON is not configured"},
+            )
+        body = json.loads(request.content)
+        models = {
+            model: {
+                "input_per_million": "1",
+                "output_per_million": "1",
+                "complete_flat_usd": "0",
+                "via_default": False,
+            }
+            for model in body.get("models") or []
+        }
+        return httpx.Response(200, json={"models": models})
+
+    respx_mock.post(url__regex=r"http://plane\.invalid/.*/model-rates").mock(side_effect=rates_handler)
+    monkeypatch.setattr(
+        review_runtime,
+        "review_completion",
+        AsyncMock(return_value=(ReviewResult(findings=[]), 10, 5)),
+    )
+    body = _review_body(tenant_id=tenant, request_id=request_id)
+    with TestClient(review_app) as client:
+        first = client.post(
+            "/internal/v1/reviews",
+            json=body,
+            headers={"Authorization": "Bearer x", "X-Tenant-ID": body["subject"]["tenant_id"]},
+        )
+        assert first.status_code == 503
+        assert state.get("stage") is None
+        second = client.post(
+            "/internal/v1/reviews",
+            json=body,
+            headers={"Authorization": "Bearer x", "X-Tenant-ID": body["subject"]["tenant_id"]},
+        )
+    assert second.status_code == 200
+    assert second.json()["status"] == "decided"
+
+
+def test_prepared_without_attempt_allows_retry(monkeypatch, review_app, plane_review_route):
+    tenant, state = plane_review_route
+    body = _review_body(tenant_id=tenant)
+    fingerprint = _fingerprint_for_body(body)
+    state["stage"] = "prepared"
+    state["input_fingerprint"] = fingerprint
+    state["attempts"] = 0
+    monkeypatch.setattr(
+        review_runtime,
+        "review_completion",
+        AsyncMock(return_value=(ReviewResult(findings=[]), 10, 5)),
+    )
+    with TestClient(review_app) as client:
+        response = client.post(
+            "/internal/v1/reviews",
+            json=body,
+            headers={"Authorization": "Bearer x", "X-Tenant-ID": body["subject"]["tenant_id"]},
+        )
+    assert response.status_code == 200
+    assert response.json()["status"] == "decided"
+
+
 def test_registry_unrated_model_rules_only(monkeypatch, review_app, plane_review_route, respx_mock):
     tenant, _state = plane_review_route
     monkeypatch.setenv(

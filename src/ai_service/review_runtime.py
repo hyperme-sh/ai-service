@@ -97,35 +97,29 @@ async def _execute_review_locked(
     fingerprint: str,
 ) -> ReviewResponse:
     existing = await review_plane.read(tenant_id, body.request_id)
+    prepared_session: dict | None = None
     if existing is not None:
         _assert_fingerprint(existing, fingerprint)
         if existing.get("stage") == "complete":
             # Plane holds status and metering only; AIuditor stores findings (#18, plane#218).
             return _response_from_plane_metadata(existing, body.request_id, result=None)
-        if existing.get("stage") in ("running", "prepared"):
+        if existing.get("stage") == "running":
             raise HTTPException(409, "Review request is already in progress")
+        if existing.get("stage") == "prepared":
+            if int(existing.get("attempts_started") or 0) > 0:
+                raise HTTPException(409, "Review request is already in progress")
+            prepared_session = existing
 
     policy = load_review_policy()
-    try:
-        session = await review_plane.prepare(
-            tenant_id=tenant_id,
-            request_id=body.request_id,
-            input_fingerprint=fingerprint,
-            review_class=body.review_class,
-            subject=body.subject.model_dump(mode="json"),
-        )
-    except review_plane.ReviewPlaneError as exc:
-        if exc.code == "input_conflict":
-            raise HTTPException(409, "Request ID reused with different input") from exc
-        if exc.code == "attempt_conflict":
-            raise HTTPException(409, "Review request is already in progress") from exc
-        return await _finish_deterministic(tenant_id, body, reason="review_funding_exhausted")
-
-    _assert_fingerprint(session, fingerprint)
-    if session.get("stage") == "complete":
-        return _response_from_plane_metadata(session, body.request_id, result=None)
 
     if not policy.funding_enabled and body.review_class == "aiuditor.review":
+        if await _prepare_session(
+            tenant_id,
+            body,
+            fingerprint,
+            existing_prepared=prepared_session,
+        ) is None:
+            return await _finish_deterministic(tenant_id, body, reason="review_funding_exhausted")
         return await _finish_deterministic(tenant_id, body, reason="review_funding_exhausted")
 
     try:
@@ -141,10 +135,80 @@ async def _execute_review_locked(
         raise
 
     if reviewer is None:
+        prepared = await _prepare_session(
+            tenant_id,
+            body,
+            fingerprint,
+            existing_prepared=prepared_session,
+        )
+        if prepared is None:
+            return await _finish_deterministic(tenant_id, body, reason="review_funding_exhausted")
         reason = "no_qualifying_model" if body.subject.local_only else "no_qualifying_reviewer"
         return await _finish_deterministic(tenant_id, body, reason=reason)
 
+    prepared = await _prepare_session(
+        tenant_id,
+        body,
+        fingerprint,
+        existing_prepared=prepared_session,
+    )
+    if prepared is None:
+        return await _finish_deterministic(tenant_id, body, reason="review_funding_exhausted")
+    session = prepared
+    if session.get("stage") == "complete":
+        return _response_from_plane_metadata(session, body.request_id, result=None)
+
     return await _run_attempts(tenant_id, body, reviewer)
+
+
+async def _prepare_session(
+    tenant_id: uuid.UUID,
+    body: ReviewRequest,
+    fingerprint: str,
+    *,
+    existing_prepared: dict | None,
+) -> dict | None:
+    try:
+        return await _ensure_prepared(
+            tenant_id,
+            body,
+            fingerprint,
+            existing_prepared=existing_prepared,
+        )
+    except review_plane.ReviewPlaneError as exc:
+        if exc.code == "review_funding_exhausted":
+            return None
+        raise
+
+
+async def _ensure_prepared(
+    tenant_id: uuid.UUID,
+    body: ReviewRequest,
+    fingerprint: str,
+    *,
+    existing_prepared: dict | None,
+) -> dict:
+    if existing_prepared is not None:
+        _assert_fingerprint(existing_prepared, fingerprint)
+        return existing_prepared
+    try:
+        session = await review_plane.prepare(
+            tenant_id=tenant_id,
+            request_id=body.request_id,
+            input_fingerprint=fingerprint,
+            review_class=body.review_class,
+            subject=body.subject.model_dump(mode="json"),
+        )
+    except review_plane.ReviewPlaneError as exc:
+        if exc.code == "input_conflict":
+            raise HTTPException(409, "Request ID reused with different input") from exc
+        if exc.code == "attempt_conflict":
+            raise HTTPException(409, "Review request is already in progress") from exc
+        if exc.code == "review_funding_exhausted":
+            raise
+        raise
+    _assert_fingerprint(session, fingerprint)
+    return session
 
 
 async def _select_reviewer(

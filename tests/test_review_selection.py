@@ -98,6 +98,25 @@ def test_registry_policy_loads_capability_floors(monkeypatch):
     assert reviewer.trust_labels == ("beta",)
 
 
+def test_local_only_allows_local_reviewer_when_remote_inference_forbidden():
+    local = _endpoint(
+        model="local",
+        local_only=True,
+        capabilities={"reasoning": 3},
+        data_handling={"remote_inference_permitted": False},
+    )
+    remote = _endpoint(
+        model="remote",
+        capabilities={"reasoning": 3},
+        data_handling={"remote_inference_permitted": False},
+    )
+    policy = _policy(local, remote, registry={"aiuditor_capability_floor": {"reasoning": 2}})
+    qualified = qualify_reviewers(policy, local_only=True, review_class="aiuditor.review")
+    assert [r.model for r in qualified] == ["local"]
+    remote_qualified = qualify_reviewers(policy, local_only=False, review_class="aiuditor.review")
+    assert remote_qualified == []
+
+
 def test_qualify_respects_capability_floor_and_data_handling():
     low = _endpoint(model="low", capabilities={"reasoning": 1})
     high = _endpoint(model="high", capabilities={"reasoning": 3})
@@ -192,6 +211,39 @@ async def test_lookup_model_rates_drops_unrated_models(monkeypatch, respx_mock):
     resolved = await review_plane.lookup_model_rates(tenant, ["priced", "unrated"])
     assert set(resolved) == {"priced"}
     assert resolved["priced"].input_per_million == Decimal("1")
+
+
+@pytest.mark.asyncio
+async def test_lookup_model_rates_batches_sixty_four_ids(monkeypatch, respx_mock):
+    import uuid
+
+    tenant = uuid.uuid4()
+    monkeypatch.setenv("PLANE_AI_TOKEN", "fixture")
+    monkeypatch.setenv("HYPERMESH_PLANE_URL", "http://plane.invalid")
+    batch_sizes: list[int] = []
+
+    def handler(request):
+        import httpx
+
+        body = __import__("json").loads(request.content)
+        models = body.get("models") or []
+        batch_sizes.append(len(models))
+        payload = {
+            model: {
+                "input_per_million": "1",
+                "output_per_million": "1",
+                "complete_flat_usd": "0",
+                "via_default": False,
+            }
+            for model in models
+        }
+        return httpx.Response(200, json={"models": payload})
+
+    respx_mock.post(url__regex=r"http://plane\.invalid/.*/model-rates").mock(side_effect=handler)
+    model_ids = [f"m{i}" for i in range(70)]
+    resolved = await review_plane.lookup_model_rates(tenant, model_ids)
+    assert len(resolved) == 70
+    assert batch_sizes == [64, 6]
 
 
 @pytest.mark.asyncio
