@@ -18,6 +18,16 @@ The AI client always uses Plane. In the Plane runtime, set `AI_ACCOUNTING_BACKEN
 
 Plane stores inference history and the `tokens.used.v1` outbox record together. See [the Plane integration](docs/features/plane.md) for deployment settings.
 
+## Marketplace event delivery
+
+The application mounts `POST /internal/events` at startup. The Marketplace
+HTTP relay sends `purchase.completed.v1` with the event UUID as the
+`Idempotency-Key` and authenticates with `AI_MARKETPLACE_EVENTS_TOKEN`.
+For licensed purchases, AI sends the license hash to Plane using the separate
+`PLANE_AI_PURCHASE_TOKEN`. Retries use the same entitlement operation and
+return Plane’s duplicate flag. No broker client or connection settings are
+required.
+
 ## Automatic image publication
 
 Each push to `main` builds the runtime and allocates the next Git patch tag
