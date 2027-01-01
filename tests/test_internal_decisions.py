@@ -27,6 +27,11 @@ def operation(monkeypatch):
     app.dependency_overrides[get_access_token_claims] = lambda: claims
     monkeypatch.setenv("AI_CONDUCTOR_CLIENT_ID", claims["azp"])
     monkeypatch.setenv("AI_INTERNAL_REVIEW_CLIENT_ID", "auditor")
+    monkeypatch.delenv("PLANE_SERVICE_URL", raising=False)
+    monkeypatch.setenv("HYPERMESH_PLANE_URL", "https://plane.invalid")
+    monkeypatch.setenv("PLANE_AI_TOKEN", "fixture")
+    monkeypatch.setenv("AIUDITOR_URL", "https://audit.invalid")
+    monkeypatch.setenv("AIUDITOR_AI_SERVICE_READER_TOKEN", "fixture")
     tenant = str(uuid.uuid4())
     body = {
         "request_id": str(uuid.uuid4()), "decision_class": REVIEW,
@@ -219,3 +224,28 @@ def test_admission_required(operation, services, monkeypatch, ack):
     assert client.post(PATH, json=body).json()["status"] == "unavailable"
     assert [item["action"] for item in journal] == ["prepare", "begin_attempt"]
     completion.assert_not_awaited()
+
+
+@pytest.mark.parametrize("setting", [
+    "AI_CONDUCTOR_CLIENT_ID", "AIUDITOR_AI_SERVICE_READER_TOKEN",
+    "AIUDITOR_URL", "HYPERMESH_PLANE_URL", "PLANE_AI_TOKEN",
+])
+def test_missing_decision_setting(operation, monkeypatch, setting):
+    client, _, body = operation
+    monkeypatch.delenv(setting)
+    execute = AsyncMock()
+    monkeypatch.setattr(runtime, "execute", execute)
+    response = client.post(PATH, json=body)
+    assert response.status_code == 503
+    assert setting in response.json()["detail"]
+    execute.assert_not_awaited()
+
+
+def test_missing_pricing_client(operation, monkeypatch):
+    client, _, body = operation
+    monkeypatch.delenv("AI_PRICING_CLIENT_ID", raising=False)
+    body.update(decision_class="decision.pricing_advice",
+                input={"pool_id": "a@default", "current_cents": 42, "utilization_bps": 5000})
+    response = client.post(PATH, json=body)
+    assert response.status_code == 503
+    assert "AI_PRICING_CLIENT_ID" in response.json()["detail"]
