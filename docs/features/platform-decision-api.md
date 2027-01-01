@@ -27,14 +27,16 @@ status, error or metadata-only replay. Never request advice while applying it.
 Configure the class floor under `AI_REVIEW_POLICY_JSON.registry.decision_capability_floors`.
 The service filters route and reviewer candidates through the deterministic
 policy endpoint at `AIUDITOR_URL` with the dedicated
-`AIUDITOR_AI_SERVICE_READER_TOKEN` and `AIUDITOR_AI_SERVICE_READER_TENANT_ID`.
+`AIUDITOR_AI_SERVICE_READER_TOKEN` in `X-Internal-Token`. The subject tenant
+sets both `X-Tenant-ID` and `subject.tenant_id`.
 Cheapest eligible reviewer wins, then self-hosting and latency. There is one
 attempt and no external retry.
 
 Plane stores only metadata, keyed by tenant, caller, class and request UUID.
 Background calls omit the task. Customer calls require a linked `subject.task_id`
-and an authoritative task lookup for model permissions and billing. That lookup
-is a pending Plane prerequisite. Do not enable customer traffic until it lands.
+and an active [issuer binding](https://github.com/hyperme-sh/plane/blob/main/docs/features/ai-decision-journal.md#issuer-task-binding)
+from Plane migration 0085. Unknown or expired tasks return unavailable
+before any inference. Only the trusted issuer can create the binding.
 Hourly and customer-key work is tracked separately from token charges. Failed
 attempts are platform costs.
 
