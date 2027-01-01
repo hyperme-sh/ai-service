@@ -17,6 +17,7 @@ from ai_service.infrastructure.event_consumers import router as events_router
 from ai_service.infrastructure.rate_limit import TenantUserRateLimiter
 from ai_service.interfaces.api.routes import router as ai_router
 from ai_service.interfaces.api.internal_reviews import router as internal_reviews_router
+from ai_service.interfaces.api.internal_decisions import router as decisions_router
 
 logger = get_logger(__name__)
 
@@ -87,6 +88,7 @@ def create_app(
     app.include_router(version_router)
     app.include_router(ai_router, prefix="/api/v1")
     app.include_router(internal_reviews_router, prefix="/internal/v1")
+    app.include_router(decisions_router, prefix="/internal/v1")
     add_optional_service_cors(app, env_var="AI_SERVICE_CORS_ORIGINS")
     logger.info("AI service: /api/v1/ai + /internal/v1/reviews + optional CORS")
     from controlplane_api.metrics import install_http_metrics
