@@ -10,7 +10,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel
 
 from ai_service import plane, review_plane
-from ai_service.domain.decision_dtos import Candidate, Decision, Response, Suggestion
+from ai_service.domain.decision_dtos import Candidate, Decision, PricingAdvice, PricingInput, Response, Suggestion
 from ai_service.infrastructure import decision_policy, review_llm
 from ai_service.infrastructure.review_config import ReviewerEndpoint, load_review_policy
 from ai_service.infrastructure.review_selection import qualify_reviewers, select_cheapest_reviewer
@@ -47,23 +47,29 @@ async def eligible(body: Decision, context: TaskContext):
     pool = qualify_reviewers(policy, local_only=local, review_class=body.decision_class)
     allowed = context.allowed_models
     pool = [r for r in pool if allowed is None or r.model in allowed]
-    routes = [c for c in body.input.candidates if allowed is None or c.model_id in allowed]
-    # Ask separately so a route with the same ID cannot confer permission on a reviewer.
-    route_policy = await decision_policy.read(body, routes)
-    if route_policy.action in ("deny", "hold"):
-        return None, [], route_policy.action
-    routes = [item for item in routes if route_policy.permits(item, local)]
-    if not routes or not pool or len(pool) > 128:
+    routes = []
+    tier = "pricing"
+    if not isinstance(body.input, PricingInput):
+        routes = [c for c in body.input.candidates if allowed is None or c.model_id in allowed]
+        route_policy = await decision_policy.read(body, routes)
+        if route_policy.action in ("deny", "hold"):
+            return None, [], route_policy.action
+        local = local or route_policy.locality.require_local
+        routes = [item for item in routes if route_policy.permits(item, local)]
+        if not routes:
+            return None, [], "no_model"
+        tier = routes[0].tier
+    if not pool or len(pool) > 128:
         return None, [], "no_model"
     reviewers = [
-        Candidate(model_id=r.model, provider=r.provider, tier=routes[0].tier,
+        Candidate(model_id=r.model, provider=r.provider, tier=tier,
                   locality="local" if r.local_only else "remote") for r in pool
     ]
     verdict = await decision_policy.read(body, reviewers)
     if verdict.action in ("deny", "hold"):
         return None, [], verdict.action
     pool = [r for r, item in zip(pool, reviewers, strict=True)
-            if verdict.permits(item, local or route_policy.locality.require_local)]
+            if verdict.permits(item, local)]
     rates = await review_plane.lookup_model_rates(body.subject.tenant_id, [r.model for r in pool])
     selected = select_cheapest_reviewer(pool, rates, policy, prefer_self_hosted=False)
     return selected, routes, "no_model"
@@ -77,15 +83,22 @@ def remaining(body: Decision) -> float:
 
 async def suggest(body: Decision, model: ReviewerEndpoint, routes: list[Candidate]):
     inp = out = 0
+    pricing = isinstance(body.input, PricingInput)
+    if pricing:
+        prompt = 'Suggest a price direction. Return only JSON with direction equal to increase, hold or decrease.'
+        payload = body.input.model_dump()
+    else:
+        prompt = 'Suggest a route for the job class. Return only {"model_id":"..."} from candidates.'
+        payload = {"prompt_class": body.input.prompt_class, "candidates": [item.model_dump() for item in routes]}
     try:
         async with asyncio.timeout(remaining(body)):
             content, inp, out = await review_llm.structured_completion(
                 reviewer=model,
-                system_prompt='Suggest a route for the job class. Return only {"model_id":"..."} from candidates.',
-                review_input={"prompt_class": body.input.prompt_class,
-                              "candidates": [item.model_dump() for item in routes]},
+                system_prompt=prompt, review_input=payload,
             )
         if len(content) <= 1024:
+            if pricing:
+                return "suggested", PricingAdvice.model_validate_json(content), inp, out
             result = Suggestion.model_validate_json(content)
             if result.model_id in {item.model_id for item in routes}:
                 return "suggested", result, inp, out

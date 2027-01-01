@@ -4,7 +4,7 @@
 
 Conductor sends a service bearer matching `AI_CONDUCTOR_CLIENT_ID` and a matching
 `X-Tenant-ID` to `POST /internal/v1/decisions`. Keep AIuditor's review client
-separate. Only `decision.model_review` is assigned in this revision.
+separate. Conductor receives `decision.model_review`.
 
 ```json
 {
@@ -39,3 +39,12 @@ from Plane migration 0085. Unknown or expired tasks return unavailable
 before any inference. Only the trusted issuer can create the binding.
 Hourly and customer-key work is tracked separately from token charges. Failed
 attempts are platform costs.
+
+## Pricing advice
+
+Only AI_PRICING_CLIENT_ID can call decision.pricing_advice. Supply a pool_id,
+current_cents (0 through one billion) and utilization_bps (0 through 10000).
+The service checks the service-purpose deterministic verdict and class floor.
+A suggestion contains only a direction of increase, hold or decrease. The
+caller retains it separately from deterministic quotes and published prices.
+Deployment requires Plane support for the class and a separate Pricing identity.

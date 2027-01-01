@@ -5,7 +5,7 @@ from typing import Literal
 import httpx
 from pydantic import BaseModel, StrictBool
 
-from ai_service.domain.decision_dtos import Candidate, Decision
+from ai_service.domain.decision_dtos import Candidate, Decision, PricingInput
 
 
 class Locality(BaseModel):
@@ -33,6 +33,8 @@ async def read(body: Decision, candidates: list[Candidate]) -> Verdict:
         "X-Tenant-ID": str(body.subject.tenant_id),
     }
     payload = body.input.model_dump(mode="json", include={"purpose", "connection_id", "prompt_class"})
+    if isinstance(body.input, PricingInput):
+        payload = {"purpose": "service", "prompt_class": body.decision_class}
     payload["subject"] = body.subject.model_dump(mode="json", exclude={"task_id"})
     payload["candidates"] = [item.model_dump() for item in candidates]
     url = os.environ["AIUDITOR_URL"].rstrip("/") + "/api/v1/aiuditor/deterministic-policy"

@@ -152,6 +152,30 @@ def test_task_billing(operation, services, billing):
     assert journal[2]["customer_key"] == (billing == "customer_key")
 
 
+@pytest.mark.parametrize("output,expected", [('{"direction":"hold"}', "suggested"),
+                                              ('{"current_cents":1}', "invalid_output")])
+def test_pricing_advice(operation, services, monkeypatch, output, expected):
+    import os
+
+    client, claims, body = operation
+    journal, _, completion = services
+    name = "decision.pricing_advice"
+    policy = json.loads(os.environ["AI_REVIEW_POLICY_JSON"])
+    policy["registry"]["decision_capability_floors"][name] = {"routing": 2}
+    monkeypatch.setenv("AI_REVIEW_POLICY_JSON", json.dumps(policy))
+    monkeypatch.setenv("AI_PRICING_CLIENT_ID", "pricing")
+    body.update(decision_class=name, input={"pool_id": "a@default", "current_cents": 42, "utilization_bps": 5000})
+    assert client.post(PATH, json=body).status_code == 403
+    claims["azp"] = "pricing"
+    completion.return_value = (output, 7, 3)
+    response = client.post(PATH, json=body).json()
+    assert response["status"] == expected
+    assert ("result" in response) == (expected == "suggested")
+    assert journal[2]["caller"] == "pricing" and journal[2]["platform_only"]
+    assert "result" not in client.post(PATH, json=body).json()
+    completion.assert_awaited_once()
+
+
 @pytest.mark.parametrize("ack", [{"accepted": False}, {}, {"accepted": 1}])
 def test_admission_required(operation, services, monkeypatch, ack):
     client, _, body = operation
@@ -181,3 +205,13 @@ def test_missing_decision_setting(operation, monkeypatch, setting):
     assert response.status_code == 503
     assert setting in response.json()["detail"]
     execute.assert_not_awaited()
+
+
+def test_missing_pricing_client(operation, monkeypatch):
+    client, _, body = operation
+    monkeypatch.delenv("AI_PRICING_CLIENT_ID", raising=False)
+    body.update(decision_class="decision.pricing_advice",
+                input={"pool_id": "a@default", "current_cents": 42, "utilization_bps": 5000})
+    response = client.post(PATH, json=body)
+    assert response.status_code == 503
+    assert "AI_PRICING_CLIENT_ID" in response.json()["detail"]

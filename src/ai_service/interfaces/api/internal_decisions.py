@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from ai_service import decision_runtime
 from ai_service.deps import require_review_tenant_header
-from ai_service.domain.decision_dtos import Decision, Response
+from ai_service.domain.decision_dtos import Decision, PricingInput, Response, RouteInput
 
 router = APIRouter(tags=["Internal decisions"])
 
@@ -27,9 +27,18 @@ async def decide(request: Request, body: Decision, claims: dict = Depends(get_ac
     client = os.getenv("AI_CONDUCTOR_CLIENT_ID", "").strip()
     auditor = os.getenv("AI_INTERNAL_REVIEW_CLIENT_ID", "aiuditor-service").strip()
     identities = {claims[key] for key in ("azp", "client_id") if claims.get(key)}
-    if not client:
-        raise HTTPException(503, "Missing setting AI_CONDUCTOR_CLIENT_ID")
-    if client == auditor or identities != {client} or body.decision_class != "decision.model_review":
+    pricing = os.getenv("AI_PRICING_CLIENT_ID", "").strip()
+    mapping = {
+        "decision.model_review": (client, "conductor", RouteInput),
+        "decision.pricing_advice": (pricing, "pricing", PricingInput),
+    }
+    target = mapping.get(body.decision_class)
+    if target and isinstance(body.input, target[2]) and not target[0]:
+        name = "AI_PRICING_CLIENT_ID" if target[1] == "pricing" else "AI_CONDUCTOR_CLIENT_ID"
+        raise HTTPException(503, f"Missing setting {name}")
+    if not target or target[0] == auditor or client == pricing or identities != {target[0]}:
+        raise ForbiddenException("Decision class unavailable for this caller")
+    if not isinstance(body.input, target[2]):
         raise ForbiddenException("Decision class unavailable for this caller")
     require_dependencies()
-    return await decision_runtime.execute(body, caller="conductor")
+    return await decision_runtime.execute(body, caller=target[1])
