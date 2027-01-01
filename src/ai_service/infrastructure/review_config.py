@@ -139,6 +139,8 @@ def load_review_policy() -> ReviewPolicy:
     version = str(data.get("version") or "0")
     funding_enabled = data.get("funding", {}).get("enabled", True) is not False
     prompts = data.get("prompts") or {}
+    if not isinstance(prompts, dict):
+        raise HTTPException(503, "Invalid AI_REVIEW_POLICY_JSON prompts")
     default_prompt = str(
         prompts.get("default")
         or data.get("system_prompt")

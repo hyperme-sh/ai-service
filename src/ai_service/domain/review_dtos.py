@@ -74,8 +74,10 @@ class StructuredReview(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
     rulings: list[ReviewRuling]
-    conversation: Literal["steady", "rising", "falling", "shifting"] | None = None
-    unable_to_judge: StrictBool | None = None
+    conversation: Literal["steady", "rising", "falling", "shifting"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    unable_to_judge: StrictBool | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ReviewUsage(BaseModel):

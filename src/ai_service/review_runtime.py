@@ -39,7 +39,8 @@ def _fingerprint_input(body: ReviewRequest) -> str:
     material = json.dumps(body.input, sort_keys=True, separators=(",", ":"))
     # Preserve legacy fingerprints, but never replay a lab session as a consult.
     if body.reviewer_role:
-        material = f"{body.review_class}:{body.reviewer_role}:{material}"
+        subject = json.dumps(body.subject.model_dump(mode="json"), sort_keys=True)
+        material = f"{body.review_class}:{body.reviewer_role}:{subject}:{material}"
     return hashlib.sha256(material.encode()).hexdigest()
 
 
@@ -402,9 +403,9 @@ async def _run_attempts(
     last_result: ReviewResult | StructuredReview | None = None
 
     while attempt <= limit:
-        if attempt == 2 and not _deadline_allows_retry(
+        if not _deadline_allows_retry(
             body.deadline_at,
-            reserve_seconds=reviewer.attempt_timeout_seconds,
+            reserve_seconds=reviewer.attempt_timeout_seconds if attempt == 2 else 0,
         ):
             break
 
@@ -534,7 +535,7 @@ async def _run_attempts(
         request_id=body.request_id,
         status="unavailable",
         reason=last_error or "deadline_exceeded",
-        attempts=min(attempt, 2),
+        attempts=attempt - 1,
         model_used=reviewer.model,
         input_tokens=total_input,
         output_tokens=total_output,

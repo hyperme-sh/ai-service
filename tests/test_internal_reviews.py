@@ -1124,3 +1124,46 @@ async def test_role_cancellation_and_timeout(plane_review_route, monkeypatch, ca
         assert (await task).status == "unavailable"
     assert state["attempts"] == 1
     assert state["complete"]["reason"] == ("cancelled" if cancel else "timeout")
+
+
+def test_expired_role_deadline_never_starts_attempt(review_app, plane_review_route, monkeypatch):
+    tenant, state = plane_review_route
+    _role_policy(monkeypatch)
+    expired = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+    body = _review_body(tenant_id=tenant, reviewer_role="consult", deadline_at=expired)
+    with TestClient(review_app) as client:
+        result = _post_role(client, body).json()
+    assert result["reason"] == "deadline_exceeded"
+    assert result["attempts"] == state["attempts"] == 0
+
+
+def test_missing_lab_and_oversized_input(review_app, plane_review_route):
+    tenant, state = plane_review_route
+    body = _review_body(tenant_id=tenant, reviewer_role="lab")
+    with TestClient(review_app) as client:
+        assert _post_role(client, body).json()["status"] == "deterministic_only"
+        body["input"]["review_input"]["segments"][0]["text"] = "x" * 8001
+        assert _post_role(client, body).status_code == 422
+    assert state["attempts"] == 0
+
+
+@pytest.mark.parametrize("field", ["model", "base_url", "prompt_version", "reviewer_role"])
+def test_invalid_role_configuration_names_field(monkeypatch, field):
+    _role_policy(monkeypatch, **{field: " "})
+    with pytest.raises(review_config.HTTPException) as error:
+        review_config.load_review_policy()
+    assert f"reviewers.1.{field}" in error.value.detail
+
+
+@pytest.mark.parametrize("finish,expected", [("length", "unavailable"), ("content_filter", "refused")])
+def test_consult_incomplete_or_refused(review_app, plane_review_route, monkeypatch, respx_mock, finish, expected):
+    tenant, state = plane_review_route
+    _role_policy(monkeypatch)
+    route = respx_mock.post("http://consult.invalid/v1/chat/completions").respond(200, json={
+        "choices": [{"finish_reason": finish, "message": {"content": '{"findings":[]}'}}],
+    })
+    with TestClient(review_app) as client:
+        result = _post_role(client, _review_body(tenant_id=tenant, reviewer_role="consult")).json()
+    assert result["status"] == expected
+    assert result.get("result") is None
+    assert state["attempts"] == route.call_count == 1

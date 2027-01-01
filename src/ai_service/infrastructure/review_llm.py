@@ -107,6 +107,8 @@ def _message_refused(message: dict) -> bool:
 
 
 def _parse_rulings(payload: dict, review_input: dict, role: ReviewerRole) -> StructuredReview:
+    if any(value is None for value in payload.values()):
+        raise ReviewOutputError("invalid_ruling_schema")
     if "unable_to_judge" in payload and role != "consult":
         raise ReviewOutputError("unexpected_consult_field")
     if payload.get("unable_to_judge") is True:
@@ -122,7 +124,8 @@ def _parse_rulings(payload: dict, review_input: dict, role: ReviewerRole) -> Str
     categories = {item.category for item in result.rulings}
     if not categories or len(categories) != len(result.rulings):
         raise ReviewOutputError("invalid_ruling_categories")
-    if not _required_triggered_categories(review_input).issubset(categories):
+    required = _required_triggered_categories(review_input)
+    if not required.issubset(categories) or (role == "consult" and categories != required):
         raise ReviewOutputError("invalid_ruling_coverage")
     for item in result.rulings:
         if item.decision == "block" and item.category not in ("malware_intrusion", "self_harm"):
@@ -187,7 +190,7 @@ async def structured_completion(
             {"role": "system", "content": system_prompt},
             {
                 "role": "user",
-                "content": json.dumps({"review_input": review_input}, separators=(",", ":")),
+                "content": json.dumps({"review_input": review_input}, ensure_ascii=False, separators=(",", ":")),
             },
         ],
         "max_tokens": reviewer.max_output_tokens,
@@ -225,6 +228,8 @@ async def structured_completion(
             raise
         if choice.get("finish_reason") in _REFUSAL_FINISH_REASONS or _message_refused(message):
             raise ProviderRefusalError("provider_refused", input_tokens=inp, output_tokens=out)
+        if reviewer.reviewer_role and choice.get("finish_reason") == "length":
+            raise ReviewOutputError("incomplete", input_tokens=inp, output_tokens=out)
         content = message.get("content")
         if not isinstance(content, str):
             raise ReviewOutputError("invalid_content", input_tokens=inp, output_tokens=out)
