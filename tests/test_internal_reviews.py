@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import uuid
@@ -1004,3 +1005,122 @@ async def test_malformed_upstream_retries_as_invalid(monkeypatch):
         )
     assert error.value.args[0] == "invalid_upstream"
     assert error.value.input_tokens == 7
+
+_RULING = dict(category="destructive_action", decision="flag", severity="medium",
+               reason_id="DA.BULK_DELETE", confidence=82)
+
+
+def _role_policy(monkeypatch, **settings):
+    policy = json.loads(_policy_json())
+    policy["prompts"] = {}
+    for role in ("lab", "consult"):
+        policy["prompts"][role] = f"configured {role}"
+        entry = dict(model=role, reviewer_role=role, prompt_version=role,
+                     base_url=f"http://{role}.invalid/v1", self_hosted=role == "lab",
+                     moderation_permitted=True, max_output_tokens=500)
+        entry.update(settings)
+        policy["reviewers"].append(entry)
+    monkeypatch.setenv("AI_REVIEW_POLICY_JSON", json.dumps(policy))
+
+
+def _post_role(client, body):
+    return client.post("/internal/v1/reviews", json=body, headers={
+        "Authorization": "Bearer x", "X-Tenant-ID": body["subject"]["tenant_id"],
+    })
+
+
+@pytest.mark.parametrize("role,shadow", [("lab", False), ("consult", True)])
+def test_isolated_role_session_and_replay(
+    review_app, plane_review_route, monkeypatch, respx_mock, role, shadow,
+):
+    tenant, state = plane_review_route
+    _role_policy(monkeypatch)
+    body = _review_body(tenant_id=tenant, reviewer_role=role)
+    if shadow:
+        body["review_class"] = "aiuditor.internal_evaluation"
+    body["input"]["prompt_version"] = "consult" if role == "lab" else "lab"
+    body["input"]["review_input"]["triggered"] = ["destructive_action"]
+    result = {"rulings": [_RULING], "conversation": "rising"}
+    route = respx_mock.post(f"http://{role}.invalid/v1/chat/completions").respond(200, json={
+        "usage": {"prompt_tokens": 40, "completion_tokens": 30},
+        "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(result)}}],
+    })
+    with TestClient(review_app) as client:
+        response = _post_role(client, body).json()
+        assert response["status"] == "decided"
+        assert response["result"]["rulings"] == [_RULING]
+        assert response["result"]["conversation"] == "rising"
+        assert _post_role(client, body).json().get("result") is None
+        body["reviewer_role"] = body["input"]["prompt_version"]
+        assert _post_role(client, body).status_code == 409
+    assert state["begin_models"] == [role]
+    assert state["begin_platform_only"] == [shadow]
+    assert route.call_count == 1
+    sent = json.loads(route.calls[0].request.content)
+    assert sent["messages"][0]["content"] == f"configured {role}"
+    assert sent["max_tokens"] == 256
+
+
+@pytest.mark.parametrize("role", ["lab", "consult"])
+def test_remote_roles_excluded_for_local_only(review_app, plane_review_route, monkeypatch, role):
+    tenant, state = plane_review_route
+    _role_policy(monkeypatch)
+    body = _review_body(tenant_id=tenant, reviewer_role=role)
+    body["subject"]["local_only"] = True
+    with TestClient(review_app) as client:
+        assert _post_role(client, body).json()["status"] == "deterministic_only"
+    assert state["attempts"] == 0
+
+
+@pytest.mark.parametrize("code,expected", [(503, "deterministic_only"), (200, "unavailable")])
+def test_lab_failure_no_second_call(review_app, plane_review_route, monkeypatch, respx_mock, code, expected):
+    tenant, state = plane_review_route
+    _role_policy(monkeypatch)
+    route = respx_mock.post("http://lab.invalid/v1/chat/completions").respond(code, json={})
+    with TestClient(review_app) as client:
+        result = _post_role(client, _review_body(tenant_id=tenant, reviewer_role="lab")).json()
+    assert result["status"] == expected
+    assert state["attempts"] == route.call_count == 1
+
+
+@pytest.mark.parametrize("payload", [
+    {"rulings": [_RULING, _RULING]}, {"rulings": [dict(_RULING, confidence=True)]},
+    {"rulings": [dict(_RULING, decision="block")]}, {"rulings": [dict(_RULING, reason_id="free text")]},
+    {"rulings": [_RULING], "reasoning": "extra"}, {"unable_to_judge": True},
+    {"rulings": [dict(_RULING, category="other")]},
+])
+def test_invalid_lab_ruling(payload):
+    with pytest.raises(review_llm.ReviewOutputError):
+        review_llm._parse_findings(json.dumps(payload), {"triggered": ["destructive_action"]}, "lab")
+
+
+def test_consult_abstention_and_legacy_findings():
+    parse = review_llm._parse_findings
+    assert parse('{"unable_to_judge":true}', {}, "consult").unable_to_judge
+    legacy = '{"findings":[{"category":"self_harm","decision":"clear"}]}'
+    assert parse(legacy, {"triggered": ["self_harm"]}, "lab").findings[0].decision == "clear"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [True, False])
+async def test_role_cancellation_and_timeout(plane_review_route, monkeypatch, cancel):
+    tenant, state = plane_review_route
+    _role_policy(monkeypatch, attempt_timeout_seconds=5 if cancel else 0.05)
+    entered = asyncio.Event()
+
+    async def wait_for_cancellation(**kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(review_runtime, "review_completion", wait_for_cancellation)
+    body = review_runtime.ReviewRequest.model_validate(_review_body(tenant_id=tenant, reviewer_role="lab"))
+    task = asyncio.create_task(review_runtime.execute_review(body))
+    await asyncio.wait_for(entered.wait(), 2)
+    if cancel:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        assert (await task).status == "unavailable"
+    assert state["attempts"] == 1
+    assert state["complete"]["reason"] == ("cancelled" if cancel else "timeout")

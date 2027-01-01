@@ -4,7 +4,7 @@ Cross-service design: [hyperme-sh/docs `design/ai-service.md`](https://github.co
 
 ## Purpose
 
-AIuditor calls this synchronous internal route after deterministic checks and its tunable filter escalate a request. ai-service runs one operator-configured full third-party reviewer under a platform-funded execution grant, records attempt metadata in Plane (no prompts or findings stored in Plane), and returns a structured outcome. Customer-facing `/api/v1/ai/*` inference routes are unchanged.
+AIuditor calls this synchronous internal route after deterministic checks and its tunable filter escalate a request. ai-service runs one operator-configured reviewer under a platform-funded execution grant, records attempt metadata in Plane (no prompts or findings stored in Plane), and returns a structured outcome. Customer-facing `/api/v1/ai/*` inference routes are unchanged.
 
 **Deploy order ([infra R57](https://github.com/FyberLabs/infra/blob/main/AGENTS.md#r57-cross-repo-pr-ordering-and-feature-to-pr-shapes)):** merge and deploy [hyperme-sh/plane#218](https://github.com/hyperme-sh/plane/issues/218) (review journal) **before** this API is enabled. AIuditor keeps verdicts and replay state in its own database.
 
@@ -64,7 +64,7 @@ Both funding controls apply: `funding.enabled` in `AI_REVIEW_POLICY_JSON` and Pl
 ## Retry and cost
 
 - Provider **refusal** (HTTP error, `message.refusal`, or `finish_reason: content_filter`): `refused`, no retry.
-- **Timeout / invalid JSON / schema / malformed upstream:** record measured tokens when the provider reported them; failed first attempts are **platform-only** for `aiuditor.review`; retry once when `deadline_at` allows; then `unavailable`.
+- **Timeout / invalid JSON / schema / malformed upstream:** record measured tokens when the provider reported them; failed first attempts are **platform-only** for `aiuditor.review`; only requests without a role retry once when `deadline_at` allows; then `unavailable`.
 - **`aiuditor.internal_evaluation`:** `begin_attempt` and successful `measured` use `platform_only: true`; response `cost_usd` is zero.
 - **Customer review (`aiuditor.review`):** `usage.cost_usd` is the non-platform attempt cost Plane returns (for pricing calibration).
 
@@ -94,3 +94,21 @@ Both funding controls apply: `funding.enabled` in `AI_REVIEW_POLICY_JSON` and Pl
 | `finish` | `status`, `reason`, `attempts`, `model_used`, `usage` | Complete session row (metadata only, never findings) |
 
 Plane stores no review results. ai-service returns `result` only on the HTTP response for a call that just finished a successful model review.
+## Role-specific reviews
+
+Follow the [lab and consult design](https://github.com/hyperme-sh/docs/blob/main/design/ai-service.md#lab-first-checker-and-bounded-consult).
+Set top-level `reviewer_role` to `lab` or `consult`. Omit it for the existing unassigned reviewer pool and retry policy.
+AIuditor supplies distinct stable request IDs for the two sessions and a shared absolute `deadline_at`.
+AIuditor owns prior-ruling checks, redaction, fallback and combining decisions. Shadow calls use separate internal evaluation sessions.
+
+Each role entry requires its own model, base URL and named `prompt_version` in the policy's `prompts` map.
+The operator prompt overrides caller preferences. Set `self_hosted` true for lab and false for consult.
+Only a same-machine lab marked `local_only` can serve local-only traffic. Set `api_key_env` explicitly for authenticated endpoints.
+Each session allows one attempt. Lab calls have at most three seconds and consult calls at most eight, bounded by the remaining deadline and operator timeout.
+The API limits compact review input to 8,000 characters using AIuditor's four-character token estimate and caps provider output at 256 tokens.
+A lab connection failure or 502/503 returns `deterministic_only` with `lab_unavailable`. Cancellation stops the provider request and records the failed attempt.
+
+Role calls accept legacy findings or a strict result with `rulings` covering each trigger once.
+Each ruling contains category, decision, severity (low/medium/high), a short reason_id and integer confidence from 0 to 100.
+Optional conversation codes are steady, rising, falling and shifting. A consult may return `{"unable_to_judge":true}` without rulings.
+Plane retains only metadata on replay.

@@ -8,7 +8,7 @@ from typing import Any
 import httpx
 from pydantic import ValidationError
 
-from ai_service.domain.review_dtos import ReviewFinding, ReviewResult
+from ai_service.domain.review_dtos import ReviewFinding, ReviewResult, ReviewerRole, StructuredReview
 from ai_service.infrastructure.review_config import ReviewerEndpoint
 
 
@@ -106,12 +106,42 @@ def _message_refused(message: dict) -> bool:
     return False
 
 
-def _parse_findings(text: str, review_input: dict[str, Any]) -> ReviewResult:
+def _parse_rulings(payload: dict, review_input: dict, role: ReviewerRole) -> StructuredReview:
+    if "unable_to_judge" in payload and role != "consult":
+        raise ReviewOutputError("unexpected_consult_field")
+    if payload.get("unable_to_judge") is True:
+        payload.setdefault("rulings", [])
+    try:
+        result = StructuredReview.model_validate(payload)
+    except ValidationError as exc:
+        raise ReviewOutputError("invalid_ruling_schema") from exc
+    if result.unable_to_judge:
+        if result.rulings:
+            raise ReviewOutputError("ambiguous_consult_result")
+        return result
+    categories = {item.category for item in result.rulings}
+    if not categories or len(categories) != len(result.rulings):
+        raise ReviewOutputError("invalid_ruling_categories")
+    if not _required_triggered_categories(review_input).issubset(categories):
+        raise ReviewOutputError("invalid_ruling_coverage")
+    for item in result.rulings:
+        if item.decision == "block" and item.category not in ("malware_intrusion", "self_harm"):
+            raise ReviewOutputError("invalid_block_category")
+    return result
+
+
+def _parse_findings(
+    text: str, review_input: dict[str, Any], role: ReviewerRole | None = None,
+) -> ReviewResult | StructuredReview:
     try:
         payload = json.loads(text)
     except json.JSONDecodeError as exc:
         raise ReviewOutputError("invalid_json") from exc
     if not isinstance(payload, dict):
+        raise ReviewOutputError("invalid_shape")
+    if role and ("rulings" in payload or "unable_to_judge" in payload):
+        return _parse_rulings(payload, review_input, role)
+    if role and set(payload) != {"findings"}:
         raise ReviewOutputError("invalid_shape")
     raw = payload.get("findings")
     if not isinstance(raw, list):
@@ -170,13 +200,15 @@ async def structured_completion(
         except httpx.TimeoutException as exc:
             raise ReviewOutputError("timeout") from exc
         except httpx.NetworkError as exc:
-            raise ReviewOutputError("timeout") from exc
+            raise ReviewOutputError("lab_unavailable" if reviewer.reviewer_role == "lab" else "timeout") from exc
         except httpx.HTTPError as exc:
             raise ReviewOutputError("upstream_protocol") from exc
         text = response.text
         if response.is_error:
             if _looks_like_refusal(response.status_code, text):
                 raise ProviderRefusalError(text[:500])
+            if reviewer.reviewer_role == "lab" and response.status_code in (502, 503):
+                raise ReviewOutputError("lab_unavailable")
             raise ReviewOutputError(f"upstream_{response.status_code}")
         try:
             data = response.json()
@@ -204,12 +236,14 @@ async def review_completion(
     reviewer: ReviewerEndpoint,
     system_prompt: str,
     review_input: dict[str, Any],
-) -> tuple[ReviewResult, int, int]:
+) -> tuple[ReviewResult | StructuredReview, int, int]:
     content, inp, out = await structured_completion(
         reviewer=reviewer, system_prompt=system_prompt, review_input=review_input,
     )
     try:
-        result = _parse_findings(content, review_input)
+        if reviewer.reviewer_role and out > reviewer.max_output_tokens:
+            raise ReviewOutputError("output_limit")
+        result = _parse_findings(content, review_input, reviewer.reviewer_role)
     except ReviewOutputError as exc:
         exc.input_tokens = inp
         exc.output_tokens = out

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import uuid
@@ -15,6 +16,8 @@ from ai_service.domain.review_dtos import (
     ReviewResponse,
     ReviewResult,
     ReviewUsage,
+    ReviewerRole,
+    StructuredReview,
 )
 from ai_service.infrastructure.review_config import (
     ReviewPolicy,
@@ -34,6 +37,9 @@ from ai_service import review_plane
 
 def _fingerprint_input(body: ReviewRequest) -> str:
     material = json.dumps(body.input, sort_keys=True, separators=(",", ":"))
+    # Preserve legacy fingerprints, but never replay a lab session as a consult.
+    if body.reviewer_role:
+        material = f"{body.review_class}:{body.reviewer_role}:{material}"
     return hashlib.sha256(material.encode()).hexdigest()
 
 
@@ -42,6 +48,12 @@ def _validate_review_input(body: ReviewRequest) -> None:
         raise HTTPException(422, "input.review_input is required")
     if not isinstance(body.input["review_input"], dict):
         raise HTTPException(422, "input.review_input must be an object")
+
+    if body.reviewer_role:
+        # Use the same four-character content estimate as AIuditor.
+        content = json.dumps(body.input["review_input"], ensure_ascii=False, separators=(",", ":"))
+        if len(content) > 2000 * 4:
+            raise HTTPException(422, "input.review_input exceeds the 2000-token review budget")
 
 
 def _deadline_allows_retry(deadline_at: datetime | None, *, reserve_seconds: float) -> bool:
@@ -67,7 +79,7 @@ def _assert_fingerprint(session: dict, fingerprint: str) -> None:
         raise HTTPException(409, "Request ID reused with different input")
 
 
-def _response_from_plane_metadata(row: dict, request_id: uuid.UUID, *, result: ReviewResult | None) -> ReviewResponse:
+def _response_from_plane_metadata(row: dict, request_id: uuid.UUID, *, result: ReviewResult | StructuredReview | None) -> ReviewResponse:
     usage_row = row.get("usage") or {}
     return ReviewResponse(
         request_id=request_id,
@@ -157,6 +169,7 @@ async def _execute_review_locked(
             tenant_id=tenant_id,
             review_class=body.review_class,
             local_only=body.subject.local_only,
+            reviewer_role=body.reviewer_role,
         )
     except review_plane.ReviewPlaneError as exc:
         if exc.status_code == 503:
@@ -191,7 +204,7 @@ async def _execute_review_locked(
     if session.get("stage") == "complete":
         return _response_from_plane_metadata(session, body.request_id, result=None)
 
-    return await _run_attempts(tenant_id, body, reviewer)
+    return await _run_attempts(tenant_id, body, reviewer, policy)
 
 
 async def _prepare_session(
@@ -253,13 +266,21 @@ async def _select_reviewer(
     tenant_id: uuid.UUID,
     review_class: str,
     local_only: bool,
+    reviewer_role: ReviewerRole | None = None,
 ) -> ReviewerEndpoint | None:
-    if policy.registry is None:
+    if local_only and reviewer_role == "consult":
+        return None
+    if policy.registry is None and reviewer_role is None:
         return select_reviewer(policy, local_only=local_only)
 
-    qualified = qualify_reviewers(policy, local_only=local_only, review_class=review_class)
+    qualified = qualify_reviewers(
+        policy, local_only=local_only, review_class=review_class, reviewer_role=reviewer_role,
+    )
     if not qualified:
         return None
+
+    if policy.registry is None:
+        return qualified[0]
 
     rates = await review_plane.lookup_model_rates(tenant_id, [reviewer.model for reviewer in qualified])
     rated = [reviewer for reviewer in qualified if reviewer.model in rates]
@@ -336,37 +357,51 @@ async def _record_failure(
     )
 
 
+async def _bounded_completion(body: ReviewRequest, reviewer: ReviewerEndpoint, system_prompt: str):
+    seconds = reviewer.attempt_timeout_seconds
+    if body.reviewer_role:
+        seconds = min(seconds, 3 if body.reviewer_role == "lab" else 8)
+    deadline = body.deadline_at
+    if deadline is not None:
+        if deadline.tzinfo is None:
+            deadline = deadline.replace(tzinfo=UTC)
+        seconds = min(seconds, (deadline - datetime.now(UTC)).total_seconds())
+    if seconds <= 0:
+        raise ReviewOutputError("timeout")
+    try:
+        async with asyncio.timeout(seconds):
+            return await review_completion(
+                reviewer=reviewer, system_prompt=system_prompt, review_input=body.input["review_input"],
+            )
+    except TimeoutError as exc:
+        raise ReviewOutputError("timeout") from exc
+
+
 async def _run_attempts(
     tenant_id: uuid.UUID,
     body: ReviewRequest,
     reviewer: ReviewerEndpoint,
+    policy: ReviewPolicy,
 ) -> ReviewResponse:
-    policy = load_review_policy()
-    system_prompt = resolve_system_prompt(policy, body.input)
-    review_input = body.input["review_input"]
+    system_prompt = (
+        policy.prompts_by_version[reviewer.prompt_version]
+        if reviewer.prompt_version else resolve_system_prompt(policy, body.input)
+    )
+    limit = 1 if body.reviewer_role else 2
     session = await review_plane.read(tenant_id, body.request_id) or {}
-    attempt = int(session.get("attempts_started") or 0) + 1
-    if attempt > 2:
-        row = await review_plane.finish(
-            tenant_id=tenant_id,
-            request_id=body.request_id,
-            status="unavailable",
-            reason="attempts_exhausted",
-            attempts=2,
-            model_used=reviewer.model,
-            input_tokens=0,
-            output_tokens=0,
-            cost_usd=Decimal(0),
-        )
-        return _response_from_plane_metadata(row, body.request_id, result=None)
+    if session.get("stage") == "complete":
+        return _response_from_plane_metadata(session, body.request_id, result=None)
+    if session.get("stage") == "running" or int(session.get("attempts_started") or 0) > 0:
+        raise HTTPException(409, "Review request is already in progress")
+    attempt = 1
 
     total_input = 0
     total_output = 0
     metered_cost = Decimal(0)
     last_error: str | None = None
-    last_result: ReviewResult | None = None
+    last_result: ReviewResult | StructuredReview | None = None
 
-    while attempt <= 2:
+    while attempt <= limit:
         if attempt == 2 and not _deadline_allows_retry(
             body.deadline_at,
             reserve_seconds=reviewer.attempt_timeout_seconds,
@@ -403,12 +438,7 @@ async def _run_attempts(
             raise
 
         try:
-            result, inp, out = await review_completion(
-                reviewer=reviewer,
-                system_prompt=system_prompt,
-                review_input=review_input,
-            )
-            last_result = result
+            last_result, inp, out = await _bounded_completion(body, reviewer, system_prompt)
         except ProviderRefusalError as exc:
             measured = await _record_failure(
                 tenant_id=tenant_id,
@@ -434,7 +464,9 @@ async def _run_attempts(
                 cost_usd=metered_cost if body.review_class == "aiuditor.review" else Decimal(0),
             )
             return _response_from_plane_metadata(row, body.request_id, result=None)
-        except ReviewOutputError as exc:
+        except (ReviewOutputError, asyncio.CancelledError) as error:
+            cancelled = isinstance(error, asyncio.CancelledError)
+            exc = ReviewOutputError("cancelled") if cancelled else error
             last_error = str(exc)
             measured = await _record_failure(
                 tenant_id=tenant_id,
@@ -448,7 +480,7 @@ async def _run_attempts(
             metered_cost += _metered_cost_for_attempt(body.review_class, measured)
             total_input += exc.input_tokens
             total_output += exc.output_tokens
-            if attempt == 1 and _deadline_allows_retry(
+            if not cancelled and attempt < limit and _deadline_allows_retry(
                 body.deadline_at,
                 reserve_seconds=reviewer.attempt_timeout_seconds,
             ):
@@ -457,7 +489,7 @@ async def _run_attempts(
             row = await review_plane.finish(
                 tenant_id=tenant_id,
                 request_id=body.request_id,
-                status="unavailable",
+                status="deterministic_only" if last_error == "lab_unavailable" else "unavailable",
                 reason=last_error,
                 attempts=attempt,
                 model_used=reviewer.model,
@@ -465,6 +497,8 @@ async def _run_attempts(
                 output_tokens=total_output,
                 cost_usd=metered_cost,
             )
+            if cancelled:
+                raise
             return _response_from_plane_metadata(row, body.request_id, result=None)
 
         measured = await review_plane.measured_attempt(

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+from ai_service.domain.review_dtos import ReviewerRole
 from ai_service.infrastructure.review_config import ReviewPolicy, ReviewerEndpoint
 
 _MODEL_UNRATED = re.compile(r"model '([^']+)' has no rate in AI_REVIEW_MODEL_COSTS_JSON")
@@ -72,11 +73,12 @@ def qualify_reviewers(
     *,
     local_only: bool,
     review_class: str,
+    reviewer_role: ReviewerRole | None = None,
 ) -> list[ReviewerEndpoint]:
     floor = capability_floor_for_class(policy, review_class)
     qualified: list[ReviewerEndpoint] = []
     for reviewer in policy.reviewers:
-        if not reviewer.moderation_permitted:
+        if reviewer.reviewer_role != reviewer_role or not reviewer.moderation_permitted:
             continue
         if not meets_data_handling(reviewer, local_only=local_only):
             continue
