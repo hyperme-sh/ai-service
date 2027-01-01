@@ -107,6 +107,8 @@ def select_cheapest_reviewer(
     candidates: list[ReviewerEndpoint],
     rates: dict[str, ModelRateQuote],
     policy: ReviewPolicy,
+    *,
+    prefer_self_hosted: bool = True,
 ) -> ReviewerEndpoint | None:
     registry = policy.registry
     if registry is None or not candidates:
@@ -123,7 +125,7 @@ def select_cheapest_reviewer(
         return None
 
     self_hosted = [pair for pair in priced if pair[0].self_hosted]
-    pool = self_hosted if self_hosted else priced
+    pool = self_hosted if prefer_self_hosted and self_hosted else priced
 
     def sort_key(item: tuple[ReviewerEndpoint, Decimal]) -> tuple[Decimal, int, int, str]:
         reviewer, cost = item
