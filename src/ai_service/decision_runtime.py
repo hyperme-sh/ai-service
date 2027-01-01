@@ -20,6 +20,8 @@ class TaskContext(BaseModel):
     billing: Literal["platform", "token", "hourly", "customer_key"]
     allowed_models: set[str] | None
 
+    performance_pin: str | None = None
+    capable_models: set[str] | None = None
     user_id: UUID | None = None
     organization_id: UUID | None = None
 
@@ -44,7 +46,12 @@ async def eligible(body: Decision, context: TaskContext):
     if not policy.registry or body.decision_class not in policy.registry.decision_capability_floors:
         return None, [], "no_model"
     local = body.subject.local_only
-    pool = qualify_reviewers(policy, local_only=local, review_class=body.decision_class)
+    selection = body.decision_class == "decision.model_selection"
+    pin = context.performance_pin if selection else None
+    # A pin overrides the selector capability floor alone. All other filters still apply.
+    pool = qualify_reviewers(policy, local_only=local, review_class="decision.pinned" if pin else body.decision_class)
+    if pin:
+        pool = [item for item in pool if item.model == pin]
     allowed = context.allowed_models
     pool = [r for r in pool if allowed is None or r.model in allowed]
     routes = []
@@ -56,6 +63,10 @@ async def eligible(body: Decision, context: TaskContext):
             return None, [], route_policy.action
         local = local or route_policy.locality.require_local
         routes = [item for item in routes if route_policy.permits(item, local)]
+        if selection and context.capable_models is not None:
+            routes = [item for item in routes if item.model_id in context.capable_models]
+        if selection and len(routes) == 1:
+            return None, routes, "suggested"
         if not routes:
             return None, [], "no_model"
         tier = routes[0].tier
@@ -140,6 +151,8 @@ async def execute(body: Decision, *, caller: str) -> Response:
     try:
         async with asyncio.timeout(remaining(body)):
             model, routes, status = await eligible(body, context)
+            if model is None and status == "suggested":
+                result = Suggestion(model_id=routes[0].model_id)
     except (TimeoutError, httpx.TimeoutException):
         status = "timeout"
     except (KeyError, ValueError, httpx.HTTPError, review_plane.ReviewPlaneError):
@@ -152,6 +165,8 @@ async def execute(body: Decision, *, caller: str) -> Response:
         if admission.get("accepted") is not True:
             return Response(request_id=body.request_id, status="unavailable")
         status, result, inp, out = await suggest(body, model, routes)
+        if status == "invalid_output" and context.performance_pin and body.decision_class == "decision.model_selection":
+            status = "deterministic_fallback"
         flags = context.metering() if result else {"platform_only": True}
         await journal("measured", attempt=1, model=model.model, provider=model.provider,
                       outcome="complete" if result else status, input_tokens=inp, output_tokens=out, **flags)

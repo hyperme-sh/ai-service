@@ -30,6 +30,7 @@ async def decide(request: Request, body: Decision, claims: dict = Depends(get_ac
     pricing = os.getenv("AI_PRICING_CLIENT_ID", "").strip()
     mapping = {
         "decision.model_review": (client, "conductor", RouteInput),
+        "decision.model_selection": (client, "conductor", RouteInput),
         "decision.pricing_advice": (pricing, "pricing", PricingInput),
     }
     target = mapping.get(body.decision_class)
