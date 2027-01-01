@@ -36,9 +36,16 @@ async def call(tenant, path, *, body=None, params=None, method=None, purchase=Fa
         if response.status_code == 409:
             raise HTTPException(409, "Conflicting Plane operation")
         response.raise_for_status()
-        data = response.json()
+        try:
+            data = response.json()
+        except ValueError as exc:
+            if path == "model-rates":
+                raise HTTPException(503, "Invalid Plane model-rates response: expected JSON") from exc
+            raise
         if isinstance(data, dict):
             return data
+        if path == "model-rates":
+            raise HTTPException(503, "Invalid Plane model-rates response: expected an object")
     except AccountingError:
         raise
     except (httpx.HTTPError, ValueError, AttributeError):

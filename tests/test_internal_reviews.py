@@ -870,6 +870,7 @@ def test_invalid_registry(monkeypatch, review_app, plane_review_route, registry)
 
 
 @pytest.mark.parametrize(("payload", "detail"), [
+    ([], "expected an object"),
     ({}, "models"),
     ({"models": []}, "models"),
     ({"models": {}}, "review-model"),
