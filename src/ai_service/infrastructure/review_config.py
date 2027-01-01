@@ -8,7 +8,9 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, NonNegativeInt, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, ValidationError
+
+from ai_service.domain.review_dtos import ReviewerRole
 
 
 @dataclass(frozen=True)
@@ -26,6 +28,8 @@ class ReviewerEndpoint:
     capabilities: dict[str, int] = field(default_factory=dict)
     data_handling: dict[str, Any] = field(default_factory=dict)
     trust_labels: tuple[str, ...] = ()
+    reviewer_role: ReviewerRole | None = None
+    prompt_version: str | None = None
 
 
 class ReviewRegistry(BaseModel):
@@ -92,12 +96,51 @@ def _load_registry(data: dict[str, Any]) -> ReviewRegistry | None:
         raise HTTPException(503, f"Invalid AI_REVIEW_POLICY_JSON {path}: {error['msg']}") from exc
 
 
+class _RoleSettings(BaseModel):
+    """Explicit roles never inherit an unrelated provider URL or API key."""
+
+    model_config = ConfigDict(strict=True, str_strip_whitespace=True, allow_inf_nan=False)
+
+    reviewer_role: ReviewerRole
+    model: str = Field(min_length=1)
+    base_url: str = Field(min_length=1)
+    prompt_version: str = Field(min_length=1)
+    max_output_tokens: int = Field(default=256, gt=0)
+    attempt_timeout_seconds: float = Field(default=30, gt=0)
+    self_hosted: bool = False
+    local_only: bool = False
+    moderation_permitted: bool = True
+    api_key_env: str | None = Field(default=None, min_length=1)
+
+
+def _role_settings(entry: dict, index: int, prompts: dict) -> _RoleSettings:
+    def invalid(field: str) -> HTTPException:
+        return HTTPException(503, f"Invalid AI_REVIEW_POLICY_JSON reviewers.{index}.{field}")
+
+    try:
+        settings = _RoleSettings.model_validate(entry)
+    except ValidationError as exc:
+        raise invalid(str(exc.errors(include_input=False)[0]["loc"][0])) from exc
+    prompt = prompts.get(settings.prompt_version)
+    if settings.prompt_version == "default" or not isinstance(prompt, str) or not prompt.strip():
+        raise invalid("prompt_version")
+    if settings.self_hosted != (settings.reviewer_role == "lab"):
+        raise invalid("self_hosted")
+    if settings.reviewer_role == "consult" and settings.local_only:
+        raise invalid("local_only")
+    if settings.api_key_env and not os.getenv(settings.api_key_env, "").strip():
+        raise invalid("api_key_env")
+    return settings
+
+
 def load_review_policy() -> ReviewPolicy:
     """Load versioned operator review policy from AI_REVIEW_POLICY_JSON."""
     data = _load_json_env("AI_REVIEW_POLICY_JSON")
     version = str(data.get("version") or "0")
     funding_enabled = data.get("funding", {}).get("enabled", True) is not False
     prompts = data.get("prompts") or {}
+    if not isinstance(prompts, dict):
+        raise HTTPException(503, "Invalid AI_REVIEW_POLICY_JSON prompts")
     default_prompt = str(
         prompts.get("default")
         or data.get("system_prompt")
@@ -109,9 +152,15 @@ def load_review_policy() -> ReviewPolicy:
     )
     prompts_by_version = {str(k): str(v) for k, v in prompts.items() if k != "default"}
     reviewers: list[ReviewerEndpoint] = []
-    for entry in data.get("reviewers") or []:
+    for index, entry in enumerate(data.get("reviewers") or []):
         if not isinstance(entry, dict):
             continue
+        role = None
+        if "reviewer_role" in entry:
+            settings = _role_settings(entry, index, prompts)
+            role = settings.reviewer_role
+            entry.update(settings.model_dump())
+            entry["max_output_tokens"] = min(settings.max_output_tokens, 256)
         model = str(entry.get("model") or "").strip()
         if not model:
             continue
@@ -125,7 +174,9 @@ def load_review_policy() -> ReviewPolicy:
                 model=model,
                 provider=str(entry.get("provider") or "unknown"),
                 base_url=base_url,
-                api_key=_api_key(entry),
+                reviewer_role=role,
+                prompt_version=entry.get("prompt_version") if role else None,
+                api_key=_api_key(entry) if not role or entry.get("api_key_env") else "",
                 moderation_permitted=entry.get("moderation_permitted", True) is not False,
                 local_only=entry.get("local_only", False) is True,
                 max_output_tokens=int(entry.get("max_output_tokens") or 150),
@@ -158,7 +209,7 @@ def resolve_system_prompt(policy: ReviewPolicy, input_payload: dict[str, Any]) -
 
 def select_reviewer(policy: ReviewPolicy, *, local_only: bool) -> ReviewerEndpoint | None:
     for reviewer in policy.reviewers:
-        if not reviewer.moderation_permitted:
+        if reviewer.reviewer_role is not None or not reviewer.moderation_permitted:
             continue
         if local_only and not reviewer.local_only:
             continue
