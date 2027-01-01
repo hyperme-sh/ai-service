@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from fastapi import HTTPException
+from pydantic import BaseModel, ConfigDict, NonNegativeInt, ValidationError
 
 
 @dataclass(frozen=True)
@@ -27,12 +28,13 @@ class ReviewerEndpoint:
     trust_labels: tuple[str, ...] = ()
 
 
-@dataclass(frozen=True)
-class ReviewRegistry:
-    aiuditor_capability_floor: dict[str, int]
-    decision_capability_floors: dict[str, dict[str, int]]
-    estimated_input_tokens: int
-    estimated_output_tokens: int
+class ReviewRegistry(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+
+    aiuditor_capability_floor: dict[str, NonNegativeInt] = {}
+    decision_capability_floors: dict[str, dict[str, NonNegativeInt]] = {}
+    estimated_input_tokens: NonNegativeInt = 2200
+    estimated_output_tokens: NonNegativeInt = 150
 
 
 @dataclass(frozen=True)
@@ -80,27 +82,14 @@ def _data_handling_map(raw: Any) -> dict[str, Any]:
 
 
 def _load_registry(data: dict[str, Any]) -> ReviewRegistry | None:
-    block = data.get("registry")
-    if not isinstance(block, dict):
+    if "registry" not in data:
         return None
-    decision_floors: dict[str, dict[str, int]] = {}
-    raw_decision = block.get("decision_capability_floors") or {}
-    if isinstance(raw_decision, dict):
-        for class_name, floor in raw_decision.items():
-            parsed = _capability_map(floor)
-            if parsed:
-                decision_floors[str(class_name)] = parsed
-    floor = _capability_map(block.get("aiuditor_capability_floor"))
-    estimated_input = int(block.get("estimated_input_tokens") or 2200)
-    estimated_output = int(block.get("estimated_output_tokens") or 150)
-    if estimated_input < 0 or estimated_output < 0:
-        raise HTTPException(503, "Invalid AI_REVIEW_POLICY_JSON")
-    return ReviewRegistry(
-        aiuditor_capability_floor=floor,
-        decision_capability_floors=decision_floors,
-        estimated_input_tokens=estimated_input,
-        estimated_output_tokens=estimated_output,
-    )
+    try:
+        return ReviewRegistry.model_validate(data["registry"])
+    except ValidationError as exc:
+        error = exc.errors(include_input=False)[0]
+        path = ".".join(["registry", *map(str, error["loc"])])
+        raise HTTPException(503, f"Invalid AI_REVIEW_POLICY_JSON {path}: {error['msg']}") from exc
 
 
 def load_review_policy() -> ReviewPolicy:

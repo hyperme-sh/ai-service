@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from ai_service.infrastructure.review_config import ReviewPolicy, ReviewerEndpoint
@@ -20,11 +20,24 @@ class ModelRateQuote:
 
     @classmethod
     def from_plane(cls, row: dict[str, Any]) -> ModelRateQuote:
-        return cls(
-            input_per_million=Decimal(str(row["input_per_million"])),
-            output_per_million=Decimal(str(row["output_per_million"])),
-            complete_flat_usd=Decimal(str(row.get("complete_flat_usd") or "0")),
-        )
+        if not isinstance(row, dict):
+            raise ValueError("expected a rate object")
+        if not isinstance(row.get("via_default"), bool):
+            raise ValueError("via_default must be a boolean")
+
+        def price(field: str) -> Decimal:
+            raw = row.get(field)
+            if not isinstance(raw, str):
+                raise ValueError(f"{field} must be a decimal string")
+            try:
+                value = Decimal(raw)
+            except InvalidOperation as exc:
+                raise ValueError(f"{field} is not a decimal") from exc
+            if not value.is_finite() or value < 0:
+                raise ValueError(f"{field} must be finite and nonnegative")
+            return value
+
+        return cls(price("input_per_million"), price("output_per_million"), price("complete_flat_usd"))
 
 
 def capability_floor_for_class(policy: ReviewPolicy, review_class: str) -> dict[str, int]:
@@ -135,9 +148,3 @@ def unrated_model_from_detail(detail: str) -> str | None:
     if match:
         return match.group(1)
     return None
-
-
-def is_config_rate_error(detail: str) -> bool:
-    if unrated_model_from_detail(detail):
-        return False
-    return "AI_REVIEW_MODEL_COSTS_JSON" in detail
