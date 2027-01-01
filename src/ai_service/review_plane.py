@@ -11,7 +11,6 @@ from fastapi import HTTPException
 from ai_service import plane
 from ai_service.infrastructure.review_selection import (
     ModelRateQuote,
-    is_config_rate_error,
     unrated_model_from_detail,
 )
 
@@ -114,15 +113,24 @@ async def _lookup_model_rates_batch(
                 if not pending:
                     return tagged_rates
                 continue
-            if is_config_rate_error(detail):
-                raise ReviewPlaneError("unavailable", status_code=503, detail=detail or None) from exc
             raise ReviewPlaneError("unavailable", status_code=503, detail=detail or None) from exc
-        models = reply.get("models") or {}
-        if not isinstance(models, dict):
-            raise ReviewPlaneError("unavailable", status_code=503)
-        for model_id, row in models.items():
-            if isinstance(row, dict):
-                tagged_rates[str(model_id)] = ModelRateQuote.from_plane(row)
+        models = reply.get("models") if isinstance(reply, dict) else None
+        try:
+            if not isinstance(models, dict):
+                raise ValueError("expected a models object")
+            missing = sorted(set(pending) - models.keys())
+            unknown = sorted(models.keys() - set(pending))
+            if missing or unknown:
+                raise ValueError(f"missing ids {missing}, unknown ids {unknown}")
+            for model_id in pending:
+                try:
+                    tagged_rates[model_id] = ModelRateQuote.from_plane(models[model_id])
+                except ValueError as exc:
+                    raise ValueError(f"{model_id}: {exc}") from exc
+        except ValueError as exc:
+            raise ReviewPlaneError(
+                "unavailable", status_code=503, detail=f"Invalid Plane model-rates response: {exc}"
+            ) from exc
         break
     return tagged_rates
 

@@ -826,37 +826,9 @@ def test_prepared_without_attempt_allows_retry(monkeypatch, review_app, plane_re
     assert response.json()["status"] == "decided"
 
 
-def test_registry_unrated_model_rules_only(monkeypatch, review_app, plane_review_route, respx_mock):
-    tenant, _state = plane_review_route
-    monkeypatch.setenv(
-        "AI_REVIEW_POLICY_JSON",
-        json.dumps(
-            {
-                "version": "registry-1",
-                "registry": {"aiuditor_capability_floor": {"reasoning": 1}},
-                "reviewers": [
-                    {
-                        "model": "only-model",
-                        "provider": "fixture",
-                        "base_url": "http://review-llm.invalid/v1",
-                        "capabilities": {"reasoning": 2},
-                    }
-                ],
-            }
-        ),
-    )
-    mock_completion = AsyncMock()
-    monkeypatch.setattr(review_runtime, "review_completion", mock_completion)
-
-    def rates_handler(request):
-        return httpx.Response(
-            503,
-            json={
-                "detail": "model 'only-model' has no rate in AI_REVIEW_MODEL_COSTS_JSON and no default entry",
-            },
-        )
-
-    respx_mock.post(url__regex=r"http://plane\.invalid/.*/model-rates").mock(side_effect=rates_handler)
+def _assert_registry_error(monkeypatch, review_app, tenant, *details):
+    completion = AsyncMock()
+    monkeypatch.setattr(review_runtime, "review_completion", completion)
     body = _review_body(tenant_id=tenant)
     with TestClient(review_app) as client:
         response = client.post(
@@ -864,10 +836,59 @@ def test_registry_unrated_model_rules_only(monkeypatch, review_app, plane_review
             json=body,
             headers={"Authorization": "Bearer x", "X-Tenant-ID": body["subject"]["tenant_id"]},
         )
-    data = response.json()
-    assert data["status"] == "deterministic_only"
-    assert data["reason"] == "no_qualifying_reviewer"
-    mock_completion.assert_not_awaited()
+    assert response.status_code == 503
+    for detail in details:
+        assert detail in response.json()["detail"]
+    completion.assert_not_awaited()
+
+
+def test_all_unrated_models_named(monkeypatch, review_app, plane_review_route, respx_mock):
+    tenant, _ = plane_review_route
+    monkeypatch.setenv("AI_REVIEW_POLICY_JSON", _registry_policy())
+
+    def unrated(request):
+        model = json.loads(request.content)["models"][0]
+        return httpx.Response(503, json={"detail": f"model '{model}' has no rate in AI_REVIEW_MODEL_COSTS_JSON"})
+
+    respx_mock.post(url__regex=r"http://plane\.invalid/.*/model-rates").mock(side_effect=unrated)
+    _assert_registry_error(
+        monkeypatch, review_app, tenant, "AI_REVIEW_MODEL_COSTS_JSON", "review-model", "expensive-model"
+    )
+
+
+@pytest.mark.parametrize("registry", [
+    None, [], {"unknown": 1}, {"estimated_input_tokens": True}, {"estimated_output_tokens": -1},
+    {"decision_capability_floors": {"decision.model_review": []}},
+    {"aiuditor_capability_floor": {"reasoning": "high"}},
+])
+def test_invalid_registry(monkeypatch, review_app, plane_review_route, registry):
+    tenant, _ = plane_review_route
+    policy = json.loads(_registry_policy())
+    policy["registry"] = registry
+    monkeypatch.setenv("AI_REVIEW_POLICY_JSON", json.dumps(policy))
+    _assert_registry_error(monkeypatch, review_app, tenant, "AI_REVIEW_POLICY_JSON", "registry")
+
+
+@pytest.mark.parametrize(("payload", "detail"), [
+    ([], "expected an object"),
+    ({}, "models"),
+    ({"models": []}, "models"),
+    ({"models": {}}, "review-model"),
+    ({"models": {"unknown": {}}}, "unknown"),
+    ({"models": {"review-model": None}}, "review-model"),
+    ({"models": {"review-model": {"via_default": 1}}}, "via_default"),
+    ({"models": {"review-model": {"via_default": False}}}, "input_per_million"),
+    ({"models": {"review-model": {"via_default": True, "input_per_million": 1}}}, "decimal string"),
+    ({"models": {"review-model": {"via_default": True, "input_per_million": "NaN"}}}, "finite"),
+    ({"models": {"review-model": {"via_default": True, "input_per_million": "oops"}}}, "decimal"),
+])
+def test_malformed_rates(monkeypatch, review_app, plane_review_route, respx_mock, payload, detail):
+    tenant, _ = plane_review_route
+    policy = json.loads(_registry_policy())
+    policy["reviewers"].pop()
+    monkeypatch.setenv("AI_REVIEW_POLICY_JSON", json.dumps(policy))
+    respx_mock.post(url__regex=r"http://plane\.invalid/.*/model-rates").respond(200, json=payload)
+    _assert_registry_error(monkeypatch, review_app, tenant, "model-rates", detail)
 
 
 def test_select_reviewer_skips_without_moderation_flag():

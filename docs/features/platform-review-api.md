@@ -53,7 +53,9 @@ When the policy includes a top-level `registry` object, ai-service selects among
 
 Each reviewer may include registry metadata: `capabilities` (map of level per dimension), `self_hosted` (Hypermesh-operated hardware), `latency_ms` (tie-breaker), optional `data_handling` constraints, and `trust_labels` (listed only; not used in selection). Policies without `registry` keep first-match selection for backward compatibility.
 
-Selection filters on moderation permission, `subject.local_only`, capability floors, and data handling; drops models Plane cannot rate; prefers qualifying self-hosted models; then picks the lowest estimated attempt cost (including `complete_flat_usd`); ties favor self-hosted, then lower `latency_ms`. Missing rates for every qualifying candidate returns `deterministic_only` / `no_qualifying_reviewer` without calling a model.
+Selection filters on moderation permission, `subject.local_only`, capability floors, and data handling; drops models Plane cannot rate; prefers qualifying self-hosted models; then picks the lowest estimated attempt cost (including `complete_flat_usd`); ties favor self-hosted, then lower `latency_ms`. If no reviewer qualifies, the service returns `deterministic_only`. If all qualifying models lack rates, HTTP 503 names the models and `AI_REVIEW_MODEL_COSTS_JSON`.
+
+The registry must be an object containing only the fields above. Floors map capabilities to nonnegative integer levels and token estimates must be nonnegative integers. Invalid settings return HTTP 503 with the configuration path when the policy loads. Each successful Plane response must contain exactly the requested model IDs, three finite nonnegative decimal strings per model and a boolean `via_default`. An invalid response returns HTTP 503 identifying the affected IDs or field. These failures occur before any model call.
 
 `begin_attempt` includes the selected `model` so Plane verifies that rate before any upstream call. Plane `503` responses name the model and `AI_REVIEW_MODEL_COSTS_JSON` when configuration or rates are missing.
 
