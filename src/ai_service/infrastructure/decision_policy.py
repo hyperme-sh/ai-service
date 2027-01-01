@@ -30,7 +30,6 @@ class Verdict(BaseModel):
 async def read(body: Decision, candidates: list[Candidate]) -> Verdict:
     headers = {
         "X-Internal-Token": os.environ["AIUDITOR_AI_SERVICE_READER_TOKEN"],
-        "X-Caller-Tenant-ID": os.environ["AIUDITOR_AI_SERVICE_READER_TENANT_ID"],
         "X-Tenant-ID": str(body.subject.tenant_id),
     }
     payload = body.input.model_dump(mode="json", include={"purpose", "connection_id", "prompt_class"})

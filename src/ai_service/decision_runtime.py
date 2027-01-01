@@ -6,6 +6,7 @@ from typing import Literal
 from uuid import UUID
 
 import httpx
+from fastapi import HTTPException
 from pydantic import BaseModel
 
 from ai_service import plane, review_plane
@@ -109,7 +110,11 @@ async def execute(body: Decision, *, caller: str) -> Response:
 
     fingerprint = hashlib.sha256(body.model_dump_json(exclude={"deadline_at"}).encode()).hexdigest()
     subject = body.subject.model_dump(mode="json")
-    context = await task_context(body, caller)
+    try:
+        async with asyncio.timeout(remaining(body)):
+            context = await task_context(body, caller)
+    except (HTTPException, ValueError, TimeoutError):
+        return Response(request_id=body.request_id, status="unavailable")
     if context.billing == "token" and not context.user_id:
         return Response(request_id=body.request_id, status="unavailable")
     subject.update(context.model_dump(mode="json", include={"user_id", "organization_id"}, exclude_none=True))
