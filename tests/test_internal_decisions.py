@@ -76,8 +76,16 @@ def services(monkeypatch):
     async def call(_, path, *, body):
         if path == "model-rates":
             assert "weak" not in body["models"]
-            return {"models": {name: {"input_per_million": price, "output_per_million": price}
-                               for name, price in [("cheap", 1), ("expensive", 2)]}}
+            prices = {"cheap": "1", "expensive": "2"}
+            return {"models": {
+                name: {
+                    "input_per_million": prices[name],
+                    "output_per_million": prices[name],
+                    "complete_flat_usd": "0",
+                    "via_default": False,
+                }
+                for name in body["models"]
+            }}
         if path.startswith("decision-tasks/"):
             return task
         journal.append(body)
@@ -181,3 +189,11 @@ def test_missing_decision_setting(operation, monkeypatch, setting):
     assert response.status_code == 503
     assert setting in response.json()["detail"]
     execute.assert_not_awaited()
+
+
+def test_unrated_decision_keeps_no_model(operation, services, monkeypatch):
+    client, _, body = operation
+    _, _, completion = services
+    monkeypatch.setattr(runtime.review_plane, "lookup_model_rates", AsyncMock(return_value={}))
+    assert client.post(PATH, json=body).json()["status"] == "no_model"
+    completion.assert_not_awaited()

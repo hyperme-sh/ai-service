@@ -146,12 +146,6 @@ async def lookup_model_rates(
     for offset in range(0, len(unique), _MODEL_RATES_BATCH_SIZE):
         chunk = unique[offset : offset + _MODEL_RATES_BATCH_SIZE]
         merged.update(await _lookup_model_rates_batch(tenant_id, chunk))
-    if not merged:
-        raise ReviewPlaneError(
-            "unavailable",
-            status_code=503,
-            detail=f"No rate in AI_REVIEW_MODEL_COSTS_JSON for qualifying models: {', '.join(unique)}",
-        )
     return merged
 
 

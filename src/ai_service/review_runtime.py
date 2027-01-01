@@ -264,7 +264,11 @@ async def _select_reviewer(
     rates = await review_plane.lookup_model_rates(tenant_id, [reviewer.model for reviewer in qualified])
     rated = [reviewer for reviewer in qualified if reviewer.model in rates]
     if not rated:
-        return None
+        models = ", ".join(dict.fromkeys(reviewer.model for reviewer in qualified))
+        raise review_plane.ReviewPlaneError(
+            "unavailable", status_code=503,
+            detail=f"No rate in AI_REVIEW_MODEL_COSTS_JSON for qualifying models: {models}",
+        )
     return select_cheapest_reviewer(rated, rates, policy)
 
 
