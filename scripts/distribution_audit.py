@@ -19,7 +19,7 @@ PRIVATE_VALUE = re.compile(r'(?<![a-z0-9-])(?:acrfyber[a-z0-9]{0,56}\.azurecr\.i
 # Import roots used by the service.
 REVIEWED_IMPORTS = frozenset("""
 ai_service api auth_service controlplane_accounting controlplane_api controlplane_db
-controlplane_events fastapi httpx psycopg pydantic spanopticon_models sqlalchemy
+controlplane_events controlplane_identity fastapi httpx psycopg pydantic spanopticon_models sqlalchemy
 starlette uvicorn
 """.split())
 
