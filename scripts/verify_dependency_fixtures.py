@@ -13,11 +13,11 @@ PUBLIC_FETCH = {"controlplane-accounting"}
 
 
 def tagged_source(requirement):
-    match = re.fullmatch(r'(controlplane-[a-z-]+|operator-ban-store|auth-service|spanopticon-models|spanopticon-tests|hypermesh-ticket) @ git\+https://github.com/hyperme-sh/([a-z-]+)\.git@(v[0-9]+\.[0-9]+\.[0-9]+)(#subdirectory=(?:core/user-service/contracts|compatibility))?', requirement)
+    match = re.fullmatch(r'(controlplane-[a-z-]+|operator-ban-store|auth-service|spanopticon-models|spanopticon-tests|hypermesh-ticket) @ git\+https://github.com/hyperme-sh/([a-z-]+)\.git@(v[0-9]+\.[0-9]+\.[0-9]+)(#subdirectory=(?:core/user-service/contracts|compatibility|service-tokens))?', requirement)
     if not match:
         raise ValueError('Unsupported dependency tag')
     name, repo, revision, subdirectory = match.groups()
-    if repo != {'controlplane-legacy-auth-bridge':'controlplane-identity','operator-ban-store':'user-service','spanopticon-models':'controlplane-models','spanopticon-tests':'controlplane-tests'}.get(name,name) or subdirectory != {'controlplane-legacy-auth-bridge':'#subdirectory=compatibility','operator-ban-store':'#subdirectory=core/user-service/contracts'}.get(name):
+    if repo != {'controlplane-service-tokens':'controlplane-identity','controlplane-legacy-auth-bridge':'controlplane-identity','operator-ban-store':'user-service','spanopticon-models':'controlplane-models','spanopticon-tests':'controlplane-tests'}.get(name,name) or subdirectory != {'controlplane-service-tokens':'#subdirectory=service-tokens','controlplane-legacy-auth-bridge':'#subdirectory=compatibility','operator-ban-store':'#subdirectory=core/user-service/contracts'}.get(name):
         raise ValueError('Unexpected dependency owner or subdirectory')
     query = subdirectory[1:].replace('/', '%2F') + '&' if subdirectory else ''
     return name, f'https://github.com/hyperme-sh/{repo}.git?{query}rev={revision}'

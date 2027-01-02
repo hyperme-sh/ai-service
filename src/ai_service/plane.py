@@ -1,9 +1,12 @@
 """AI service client for Plane's tenant-scoped operations."""
 from dataclasses import dataclass
+import asyncio
+from uuid import uuid4
 import hashlib
 import os
 
 import httpx
+from controlplane_service_tokens import configured_client
 from fastapi import HTTPException
 from controlplane_accounting import AccountingError
 from controlplane_accounting.contract import ERROR_STATUS
@@ -11,15 +14,29 @@ from controlplane_accounting.contract import ERROR_STATUS
 
 async def call(tenant, path, *, body=None, params=None, method=None, purchase=False):
     base = os.getenv("HYPERMESH_PLANE_URL") or os.getenv("PLANE_SERVICE_URL")
-    token = os.getenv("PLANE_AI_PURCHASE_TOKEN" if purchase else "PLANE_AI_TOKEN")
-    if not base or not token:
+    pilot = not purchase and os.getenv("HYPERMESH_DEPLOYMENT_TIER") == "test"
+    if not base:
         raise HTTPException(503, "Plane is not configured")
     url = f"{base.rstrip('/')}/api/v1/hypermesh/internal/ai/{tenant}/{path}"
-    headers = {"Authorization": "Bearer " + token, "X-Tenant-ID": str(tenant)}
     try:
         async with httpx.AsyncClient(timeout=15, trust_env=False) as client:
-            response = await client.request(method or ("POST" if body is not None else "GET"),
+            async def send(token, request_id):
+                headers = {"Authorization": "Bearer " + token, "X-Tenant-ID": str(tenant)}
+                if request_id:
+                    headers["X-Request-ID"] = request_id
+                return await client.request(method or ("POST" if body is not None else "GET"),
                                             url, params=params, json=body, headers=headers)
+
+            if pilot:
+                deadline = asyncio.get_running_loop().time() + 15
+                caller = configured_client("svc-ai-service", "AI_SERVICE_PRIVATE_KEY")
+                response = await caller.request(audience="plane", scopes=frozenset({"plane.ai"}),
+                                                request_id=str(uuid4()), deadline=deadline, send=send)
+            else:
+                token = os.getenv("PLANE_AI_PURCHASE_TOKEN" if purchase else "PLANE_AI_TOKEN")
+                if not token:
+                    raise HTTPException(503, "Plane is not configured")
+                response = await send(token, None)
         if response.is_error and path.startswith("accounting-requests/"):
             detail = response.json().get("detail")
             if isinstance(detail, str) and ERROR_STATUS.get(detail) == response.status_code:

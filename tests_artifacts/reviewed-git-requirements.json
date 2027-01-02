@@ -22,6 +22,7 @@
   "controlplane-db": [],
   "controlplane-events": [],
   "controlplane-identity": [],
+  "controlplane-service-tokens": [],
   "controlplane-sdk": [],
   "controlplane-tenancy": [
     "controlplane-db @ git+https://github.com/hyperme-sh/controlplane-db.git@v0.1.0"

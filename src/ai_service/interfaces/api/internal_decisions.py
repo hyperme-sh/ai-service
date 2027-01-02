@@ -5,7 +5,7 @@ from auth_service.deps import get_access_token_claims
 from controlplane_api.exceptions import ForbiddenException
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from ai_service import decision_runtime
+from ai_service import decision_runtime, plane
 from ai_service.deps import require_review_tenant_header
 from ai_service.domain.decision_dtos import Decision, Response
 
@@ -13,7 +13,12 @@ router = APIRouter(tags=["Internal decisions"])
 
 
 def require_dependencies():
-    for name in ("AIUDITOR_AI_SERVICE_READER_TOKEN", "AIUDITOR_URL", "PLANE_AI_TOKEN"):
+    required = ["AIUDITOR_AI_SERVICE_READER_TOKEN", "AIUDITOR_URL"]
+    if os.getenv("HYPERMESH_DEPLOYMENT_TIER") == "test":
+        plane.configured_client("svc-ai-service", "AI_SERVICE_PRIVATE_KEY")
+    else:
+        required.append("PLANE_AI_TOKEN")
+    for name in required:
         if not os.getenv(name, "").strip():
             raise HTTPException(503, f"Missing setting {name}")
     if not (os.getenv("HYPERMESH_PLANE_URL") or os.getenv("PLANE_SERVICE_URL", "")).strip():

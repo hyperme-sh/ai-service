@@ -25,6 +25,8 @@ case "${1:-}" in
     sync_options+=(--no-install-package controlplane-events)
     export_options+=(--no-emit-package controlplane-events)
     sync_options+=(--no-install-package controlplane-identity)
+    sync_options+=(--no-install-package controlplane-service-tokens)
+    export_options+=(--no-emit-package controlplane-service-tokens)
     export_options+=(--no-emit-package controlplane-identity)
     sync_options+=(--no-install-package controlplane-sdk)
     export_options+=(--no-emit-package controlplane-sdk)
