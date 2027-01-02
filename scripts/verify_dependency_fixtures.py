@@ -37,7 +37,7 @@ def verify(root):
     expected_fixtures = set(locked) - PUBLIC_FETCH
     if len(records) != len(expected_fixtures) or {r['distribution'] for r in records} != expected_fixtures:
         raise ValueError('Fixture inventory differs from locked dependencies')
-    def references(requirements):
+    def references(requirements, *, transitive=False):
         children = set()
         for requirement in requirements:
             if 'git+' not in requirement: continue
@@ -47,6 +47,19 @@ def verify(root):
                 # are rejected by tagged_source(), so an extra-only edge is not active.
                 if not re.fullmatch(r"extra == (['\"])[a-z0-9-]+\1", marker):
                     raise ValueError('Unsupported conditional dependency')
+                continue
+            prefix = 'controlplane-identity @ git+https://github.com/hyperme-sh/controlplane-identity.git@'
+            if base.startswith(prefix):
+                name = 'controlplane-identity'
+                source = locked[name]['source']['git']
+                revision = source.partition('#')[2]
+                expected = prefix + revision
+                if (not re.fullmatch('[0-9a-f]{40}', revision)
+                        or source != f'https://github.com/hyperme-sh/controlplane-identity.git?rev={revision}#{revision}'
+                        or expected not in project['tool']['uv']['override-dependencies']
+                        or not (base == expected or (transitive and base == prefix + 'v0.15.0'))):
+                    raise ValueError('Identity revision differs from the workspace override')
+                children.add(name)
                 continue
             name, source = tagged_source(base)
             if name not in locked or locked[name]['source']['git'].partition('#')[0] != source:
@@ -82,7 +95,7 @@ def verify(root):
             declared = [r for r in info.get_all('Requires-Dist', []) if 'git+' in r]
             if declared != reviewed.get(name):
                 raise ValueError('Fixture dependency declarations differ from reviewed source')
-            graph[name] = references(info.get_all('Requires-Dist', []))
+            graph[name] = references(info.get_all('Requires-Dist', []), transitive=True)
         wheels.append(wheel.resolve())
     reached, pending = set(), list(roots)
     while pending:
