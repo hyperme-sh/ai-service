@@ -6,7 +6,7 @@ import hashlib
 import os
 
 import httpx
-from controlplane_identity.security.service_tokens import configured_client
+from controlplane_service_tokens import configured_client
 from fastapi import HTTPException
 from controlplane_accounting import AccountingError
 from controlplane_accounting.contract import ERROR_STATUS

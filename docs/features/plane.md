@@ -15,3 +15,5 @@ outbox. Delivery retries use the same UUID and require no client replay.
 For purchases, route authenticated Marketplace deliveries to /internal/events
 using AI_MARKETPLACE_EVENTS_TOKEN. The separate PLANE_AI_PURCHASE_TOKEN
 authorizes recording the license hash after Plane verifies the listing.
+
+The standalone controlplane-service-tokens package supplies service authentication without changing the interactive Identity version.

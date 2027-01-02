@@ -13,6 +13,13 @@ PUBLIC_FETCH = {"controlplane-accounting"}
 
 
 def tagged_source(requirement):
+    service = re.fullmatch(
+        r'controlplane-service-tokens @ git\+https://github\.com/hyperme-sh/controlplane-identity'
+        r'\.git@([0-9a-f]{40})#subdirectory=service-tokens', requirement)
+    if service:
+        return 'controlplane-service-tokens', (
+            'https://github.com/hyperme-sh/controlplane-identity.git?subdirectory=service-tokens&rev='
+            + service.group(1))
     match = re.fullmatch(r'(controlplane-[a-z-]+|operator-ban-store|auth-service|spanopticon-models|spanopticon-tests|hypermesh-ticket) @ git\+https://github.com/hyperme-sh/([a-z-]+)\.git@(v[0-9]+\.[0-9]+\.[0-9]+)(#subdirectory=(?:core/user-service/contracts|compatibility))?', requirement)
     if not match:
         raise ValueError('Unsupported dependency tag')
@@ -37,7 +44,7 @@ def verify(root):
     expected_fixtures = set(locked) - PUBLIC_FETCH
     if len(records) != len(expected_fixtures) or {r['distribution'] for r in records} != expected_fixtures:
         raise ValueError('Fixture inventory differs from locked dependencies')
-    def references(requirements, *, transitive=False):
+    def references(requirements):
         children = set()
         for requirement in requirements:
             if 'git+' not in requirement: continue
@@ -48,22 +55,11 @@ def verify(root):
                 if not re.fullmatch(r"extra == (['\"])[a-z0-9-]+\1", marker):
                     raise ValueError('Unsupported conditional dependency')
                 continue
-            prefix = 'controlplane-identity @ git+https://github.com/hyperme-sh/controlplane-identity.git@'
-            if base.startswith(prefix):
-                name = 'controlplane-identity'
-                source = locked[name]['source']['git']
-                revision = source.partition('#')[2]
-                expected = prefix + revision
-                if (not re.fullmatch('[0-9a-f]{40}', revision)
-                        or source != f'https://github.com/hyperme-sh/controlplane-identity.git?rev={revision}#{revision}'
-                        or expected not in project['tool']['uv']['override-dependencies']
-                        or not (base == expected or (transitive and base == prefix + 'v0.15.0'))):
-                    raise ValueError('Identity revision differs from the workspace override')
-                children.add(name)
-                continue
             name, source = tagged_source(base)
             if name not in locked or locked[name]['source']['git'].partition('#')[0] != source:
                 raise ValueError('Declared dependency differs from locked dependency')
+            if name == 'controlplane-service-tokens' and locked[name]['source']['git'].partition('#')[2] != source.split('rev=')[-1]:
+                raise ValueError('Service token revision differs from the locked commit')
             children.add(name)
         return children
     roots = references(project['project']['dependencies'] + project.get('dependency-groups', {}).get('dev', []))
@@ -95,7 +91,7 @@ def verify(root):
             declared = [r for r in info.get_all('Requires-Dist', []) if 'git+' in r]
             if declared != reviewed.get(name):
                 raise ValueError('Fixture dependency declarations differ from reviewed source')
-            graph[name] = references(info.get_all('Requires-Dist', []), transitive=True)
+            graph[name] = references(info.get_all('Requires-Dist', []))
         wheels.append(wheel.resolve())
     reached, pending = set(), list(roots)
     while pending:

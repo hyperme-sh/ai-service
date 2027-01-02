@@ -11,7 +11,7 @@ import tomllib
 import sys
 from urllib.parse import urlsplit, parse_qs
 
-PUBLIC_GIT = {'controlplane-accounting': 'hyperme-sh/controlplane-accounting', 'auth-service': 'hyperme-sh/auth-service', 'controlplane-api': 'hyperme-sh/controlplane-api', 'controlplane-core': 'hyperme-sh/controlplane-core', 'controlplane-db': 'hyperme-sh/controlplane-db', 'controlplane-events': 'hyperme-sh/controlplane-events', 'controlplane-identity': 'hyperme-sh/controlplane-identity', 'controlplane-sdk': 'hyperme-sh/controlplane-sdk', 'controlplane-tenancy': 'hyperme-sh/controlplane-tenancy', 'operator-ban-store': 'hyperme-sh/user-service', 'spanopticon-models': 'hyperme-sh/controlplane-models', 'spanopticon-tests': 'hyperme-sh/controlplane-tests'}
+PUBLIC_GIT = {'controlplane-service-tokens': 'hyperme-sh/controlplane-identity', 'controlplane-accounting': 'hyperme-sh/controlplane-accounting', 'auth-service': 'hyperme-sh/auth-service', 'controlplane-api': 'hyperme-sh/controlplane-api', 'controlplane-core': 'hyperme-sh/controlplane-core', 'controlplane-db': 'hyperme-sh/controlplane-db', 'controlplane-events': 'hyperme-sh/controlplane-events', 'controlplane-identity': 'hyperme-sh/controlplane-identity', 'controlplane-sdk': 'hyperme-sh/controlplane-sdk', 'controlplane-tenancy': 'hyperme-sh/controlplane-tenancy', 'operator-ban-store': 'hyperme-sh/user-service', 'spanopticon-models': 'hyperme-sh/controlplane-models', 'spanopticon-tests': 'hyperme-sh/controlplane-tests'}
 PRIVATE_PARTS = {'.git', '.aws', '.azure', '.ssh', 'private-rules', 'review-data', 'node_modules'}
 PRIVATE_VALUE = re.compile(r'(?<![a-z0-9-])(?:acrfyber[a-z0-9]{0,56}\.azurecr\.io|[a-z0-9-]{1,63}\.(?:privatelink\.[a-z0-9.-]|ts\.net))', re.I)
 
@@ -19,7 +19,7 @@ PRIVATE_VALUE = re.compile(r'(?<![a-z0-9-])(?:acrfyber[a-z0-9]{0,56}\.azurecr\.i
 # Import roots used by the service.
 REVIEWED_IMPORTS = frozenset("""
 ai_service api auth_service controlplane_accounting controlplane_api controlplane_db
-controlplane_events controlplane_identity fastapi httpx psycopg pydantic spanopticon_models sqlalchemy
+controlplane_events controlplane_service_tokens fastapi httpx psycopg pydantic spanopticon_models sqlalchemy
 starlette uvicorn
 """.split())
 
@@ -49,14 +49,14 @@ def git_inventory(root):
         parsed=urlsplit(source['git']);repo=parsed.path.removesuffix('.git').strip('/')
         revision=parsed.fragment
         query=parse_qs(parsed.query)
-        subdirectory={'operator-ban-store':'core/user-service/contracts'}.get(package['name'])
+        subdirectory={'controlplane-service-tokens':'service-tokens','operator-ban-store':'core/user-service/contracts'}.get(package['name'])
         expected_query={'rev':query.get('rev', [])}
         if subdirectory:expected_query['subdirectory']=[subdirectory]
         if (parsed.scheme!='https' or parsed.netloc!='github.com' or
             PUBLIC_GIT.get(package['name'])!=repo or not re.fullmatch('[0-9a-f]{40}',revision) or
             len(expected_query['rev']) != 1 or
             (not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', expected_query['rev'][0])
-             and not (package['name'] == 'controlplane-identity' and expected_query['rev'] == [revision]))
+             and not (package['name'] == 'controlplane-service-tokens' and expected_query['rev'] == [revision]))
             or query!=expected_query):
             raise ValueError('Unreviewed Git dependency: '+package['name'])
         rows.append({'name':package['name'],'repository':repo,'revision':revision})
