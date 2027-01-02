@@ -1,6 +1,11 @@
 # AI persistence through Plane
 
-Configure HYPERMESH_PLANE_URL (or PLANE_SERVICE_URL) and PLANE_AI_TOKEN.
+Configure HYPERMESH_PLANE_URL (or PLANE_SERVICE_URL) and, outside TEST, PLANE_AI_TOKEN.
+In TEST set HYPERMESH_DEPLOYMENT_TIER=test. The worker uses the reconciled
+AI_SERVICE_PRIVATE_KEY, KEYCLOAK_CLIENT_KEY_ID, KEYCLOAK_ISSUER and
+KEYCLOAK_JWKS_URL for svc-ai-service. The plane.ai grant targets Plane only.
+A 401 refresh preserves the request ID. Missing credentials fail with 503
+even when the old bearer remains present. Restart workers on key rotation.
 Plane owns the accounting journal, funding settings and model limits. AI checks
 tenant, ACL and organization authority before invoking the model. Reuse the
 same request UUID to recover a stored measurement after a connection failure.
