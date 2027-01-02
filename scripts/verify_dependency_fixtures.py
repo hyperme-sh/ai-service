@@ -13,18 +13,11 @@ PUBLIC_FETCH = {"controlplane-accounting"}
 
 
 def tagged_source(requirement):
-    service = re.fullmatch(
-        r'controlplane-service-tokens @ git\+https://github\.com/hyperme-sh/controlplane-identity'
-        r'\.git@([0-9a-f]{40})#subdirectory=service-tokens', requirement)
-    if service:
-        return 'controlplane-service-tokens', (
-            'https://github.com/hyperme-sh/controlplane-identity.git?subdirectory=service-tokens&rev='
-            + service.group(1))
-    match = re.fullmatch(r'(controlplane-[a-z-]+|operator-ban-store|auth-service|spanopticon-models|spanopticon-tests|hypermesh-ticket) @ git\+https://github.com/hyperme-sh/([a-z-]+)\.git@(v[0-9]+\.[0-9]+\.[0-9]+)(#subdirectory=(?:core/user-service/contracts|compatibility))?', requirement)
+    match = re.fullmatch(r'(controlplane-[a-z-]+|operator-ban-store|auth-service|spanopticon-models|spanopticon-tests|hypermesh-ticket) @ git\+https://github.com/hyperme-sh/([a-z-]+)\.git@(v[0-9]+\.[0-9]+\.[0-9]+)(#subdirectory=(?:core/user-service/contracts|compatibility|service-tokens))?', requirement)
     if not match:
         raise ValueError('Unsupported dependency tag')
     name, repo, revision, subdirectory = match.groups()
-    if repo != {'controlplane-legacy-auth-bridge':'controlplane-identity','operator-ban-store':'user-service','spanopticon-models':'controlplane-models','spanopticon-tests':'controlplane-tests'}.get(name,name) or subdirectory != {'controlplane-legacy-auth-bridge':'#subdirectory=compatibility','operator-ban-store':'#subdirectory=core/user-service/contracts'}.get(name):
+    if repo != {'controlplane-service-tokens':'controlplane-identity','controlplane-legacy-auth-bridge':'controlplane-identity','operator-ban-store':'user-service','spanopticon-models':'controlplane-models','spanopticon-tests':'controlplane-tests'}.get(name,name) or subdirectory != {'controlplane-service-tokens':'#subdirectory=service-tokens','controlplane-legacy-auth-bridge':'#subdirectory=compatibility','operator-ban-store':'#subdirectory=core/user-service/contracts'}.get(name):
         raise ValueError('Unexpected dependency owner or subdirectory')
     query = subdirectory[1:].replace('/', '%2F') + '&' if subdirectory else ''
     return name, f'https://github.com/hyperme-sh/{repo}.git?{query}rev={revision}'
@@ -58,8 +51,6 @@ def verify(root):
             name, source = tagged_source(base)
             if name not in locked or locked[name]['source']['git'].partition('#')[0] != source:
                 raise ValueError('Declared dependency differs from locked dependency')
-            if name == 'controlplane-service-tokens' and locked[name]['source']['git'].partition('#')[2] != source.split('rev=')[-1]:
-                raise ValueError('Service token revision differs from the locked commit')
             children.add(name)
         return children
     roots = references(project['project']['dependencies'] + project.get('dependency-groups', {}).get('dev', []))

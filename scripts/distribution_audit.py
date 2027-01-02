@@ -55,8 +55,7 @@ def git_inventory(root):
         if (parsed.scheme!='https' or parsed.netloc!='github.com' or
             PUBLIC_GIT.get(package['name'])!=repo or not re.fullmatch('[0-9a-f]{40}',revision) or
             len(expected_query['rev']) != 1 or
-            (not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', expected_query['rev'][0])
-             and not (package['name'] == 'controlplane-service-tokens' and expected_query['rev'] == [revision]))
+            not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', expected_query['rev'][0])
             or query!=expected_query):
             raise ValueError('Unreviewed Git dependency: '+package['name'])
         rows.append({'name':package['name'],'repository':repo,'revision':revision})
